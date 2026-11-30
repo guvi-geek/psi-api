@@ -270,8 +270,14 @@ export async function runReport(options: RunnerOptions): Promise<RunnerResult> {
 async function saveWithRetry<T>(write: () => Promise<T>): Promise<T> {
   try {
     return await write();
-  } catch {
-    return write();
+  } catch (first) {
+    try {
+      return await write();
+    } catch (second) {
+      // The first try stored the report and only its list entry failed: a retry that fails
+      // earlier does not undo that, so the report is still saved (#19).
+      throw first instanceof SummaryNotSavedError && !(second instanceof SummaryNotSavedError) ? first : second;
+    }
   }
 }
 

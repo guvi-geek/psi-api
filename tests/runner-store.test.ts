@@ -95,6 +95,23 @@ describe('runReport with a store', () => {
     expect(result.warnings.some((warning) => warning.startsWith('Measured, but'))).toBe(false);
   });
 
+  it('still counts the report saved when the retry after a failed list entry fails earlier (#19)', async () => {
+    let tries = 0;
+    class DropsThenFails extends FileStore {
+      override async saveReport(...args: Parameters<FileStore['saveReport']>) {
+        tries += 1;
+        if (tries > 1) throw new Error('not reconnected yet');
+        const { location } = await super.saveReport(...args);
+        throw new SummaryNotSavedError(location, new Error('connection reset'));
+      }
+    }
+    const result = await runReport({ url: 'https://www.guvi.in/zen-class/', runs: 2, apiKey: 'k', fetchImpl, sleepImpl: async () => {}, store: new DropsThenFails(dir) });
+    expect(tries).toBe(2);
+    expect(result.saved).toBe(true);
+    expect(result.warnings.some((warning) => warning.startsWith('Stored, but not in the report list yet'))).toBe(true);
+    expect(result.warnings.some((warning) => warning.startsWith('Measured, but'))).toBe(false);
+  });
+
   it('saves on the second try after one failed write', async () => {
     let tries = 0;
     class FlakyStore extends FileStore {

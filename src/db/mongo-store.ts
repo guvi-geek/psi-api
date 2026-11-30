@@ -160,14 +160,15 @@ export async function fillMissingSummaries(options: { all?: boolean; batch?: num
   let added = 0;
   for (;;) {
     const page = await find<ReportDoc>(db, COLLECTIONS.reports, after ? { reportId: { $gt: after } } : {}, {
-      projection: { reportId: 1 },
+      // No _id: the reportId index alone answers the page, so no report text is read.
+      projection: { _id: 0, reportId: 1 },
       sort: { reportId: 1 },
       limit: batch,
     });
     if (page.length === 0) break;
     after = page[page.length - 1]!.reportId;
     const ids = page.map((doc) => doc.reportId);
-    const listed = await find<SummaryDoc>(db, COLLECTIONS.summaries, { reportId: { $in: ids } }, { projection: { reportId: 1 } });
+    const listed = await find<SummaryDoc>(db, COLLECTIONS.summaries, { reportId: { $in: ids } }, { projection: { _id: 0, reportId: 1 } });
     const have = new Set(listed.map((doc) => doc.reportId));
     const missing = ids.filter((reportId) => !have.has(reportId));
     if (missing.length === 0) continue;
@@ -197,13 +198,22 @@ function isTimeLimit(error: unknown): boolean {
 /** A report's list entry, upserted (never deleted) beside the report itself. */
 export async function saveSummary(db: string, report: AggregatedReport): Promise<void> {
   const host = hostKey(report.url);
-  await update<SummaryDoc>(
-    db,
-    COLLECTIONS.summaries,
-    { reportId: report.reportId },
-    { reportId: report.reportId, url: report.url, summary: summarize(report, host) },
-    { upsert: true },
-  );
+  const write = () =>
+    update<SummaryDoc>(
+      db,
+      COLLECTIONS.summaries,
+      { reportId: report.reportId },
+      { reportId: report.reportId, url: report.url, summary: summarize(report, host) },
+      { upsert: true },
+    );
+  try {
+    await write();
+  } catch (error) {
+    // Two upserts inserted the same new entry at once (the fill and this write): MongoDB 3.6
+    // does not retry that, so this does. The entry exists now, so the retry updates it.
+    if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
+    await write();
+  }
 }
 
 export class MongoStore implements ReportStore {

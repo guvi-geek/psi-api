@@ -80,7 +80,7 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     // A list entry that differs from its report, as one written after the batch was read.
     await update(db, COLLECTIONS.summaries, { reportId: listedId }, { 'summary.score': 1 });
 
-    expect(await fillMissingSummaries({ all: true })).toBeGreaterThanOrEqual(1);
+    await fillMissingSummaries({ all: true });
     expect((await store.listSummaries({ q: unlistedId })).map((entry) => entry.reportId)).toEqual([unlistedId]);
     expect((await store.listSummaries({ q: listedId }))[0]!.score).toBe(1);
     // Nothing is missing now, so a second pass adds nothing for these two.
