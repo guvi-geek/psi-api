@@ -60,10 +60,34 @@ describe('GET /reports, a page at a time', () => {
     expect(last.next).toBeNull();
   });
 
-  it('pages 50 at a time by default, and has no next page when all fit', async () => {
+  it('has no next page when all fit', async () => {
     const body = (await app.inject({ method: 'GET', url: '/reports' })).json();
     expect(ids(body)).toEqual(newestFirst);
     expect(body.next).toBeNull();
+  });
+
+  it('pages 50 at a time by default (#14)', async () => {
+    // 52 reports in a folder of their own, so the default limit is what cuts the page.
+    const many = await mkdtemp(path.join(tmpdir(), 'psi-api-report-list-52-'));
+    const manyIds = Array.from({ length: 52 }, (_, i) => `2026-11-27T11-${String(i).padStart(2, '0')}-00Z-mobile-${String(i).padStart(6, '0')}`);
+    try {
+      for (const reportId of manyIds) {
+        const runs = [makeReport({ fetchTime: reportId, url: 'https://many.test/' })];
+        await saveReport(applyTargets(aggregateReports(runs, { reportId, runsRequested: 1 })), runs, many);
+      }
+      const server = buildServer({ store: new FileStore(many) });
+      await server.ready();
+      const first = (await server.inject({ method: 'GET', url: '/reports' })).json();
+      const second = (await server.inject({ method: 'GET', url: `/reports?before=${first.next}` })).json();
+      await server.close();
+      const newest = [...manyIds].reverse();
+      expect(ids(first)).toEqual(newest.slice(0, 50));
+      expect(first.next).toBe(newest[49]);
+      expect(ids(second)).toEqual(newest.slice(50));
+      expect(second.next).toBeNull();
+    } finally {
+      await rm(many, { recursive: true, force: true });
+    }
   });
 
   it('filters by page address on the server, ignoring case', async () => {

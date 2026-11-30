@@ -104,6 +104,39 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     await expect(store.updateReport({ ...report, reportId: freshId() })).rejects.toThrow(/no stored report/);
   });
 
+  it('pages with before and limit, and searches as text: any case, regex characters taken literally (#14)', async () => {
+    // A page address no other run uses, with capitals and regex characters in it.
+    const tag = Math.random().toString(16).slice(2, 10);
+    const url = `https://Paging-${tag}.test/A+b(1)`;
+    const older = freshId();
+    const second = freshId();
+    // An old-format id and a new-format id from the same second: the new one sorts after it.
+    const ids = [older, second, `${second}-0a1b2c`];
+    // freshId adds random minutes, so newest first is plain id order, descending.
+    const newestFirst = [...ids].sort().reverse();
+    expect(newestFirst.indexOf(ids[2]!)).toBe(newestFirst.indexOf(second) - 1);
+    for (const reportId of ids) {
+      const { report, runs } = storedReport(reportId);
+      await store.saveReport({ ...report, url }, runs);
+    }
+    const q = url.toLowerCase().replace('paging', 'PAGING');
+    const chain: string[] = [];
+    let before: string | undefined;
+    for (;;) {
+      const page = await store.listSummaries({ q, limit: 1, ...(before ? { before } : {}) });
+      if (page.length === 0) break;
+      expect(page).toHaveLength(1);
+      chain.push(page[0]!.reportId);
+      before = page[0]!.reportId;
+    }
+    expect(chain).toEqual(newestFirst);
+    // "." and "(" are not regex: "A.b" does not match "A+b", and "(1)" matches only itself.
+    expect(await store.listSummaries({ q: `${tag}.test/A.b` })).toEqual([]);
+    expect((await store.listSummaries({ q: `${tag}.TEST/a+B(1)` })).map((s) => s.reportId)).toEqual(newestFirst);
+    // The search also finds a report by its id (#13).
+    expect((await store.listSummaries({ q: `${second}-0A1B2C`, limit: 5 })).map((s) => s.reportId)).toEqual([ids[2]]);
+  });
+
   it('returns null for a report it does not hold or an id that cannot exist, and refuses to write one', async () => {
     expect(await store.loadReport(freshId())).toBeNull();
     expect(await store.loadRuns(freshId())).toBeNull();
