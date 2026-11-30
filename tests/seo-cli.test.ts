@@ -417,6 +417,17 @@ describe('the category views and the --seoId / --seoList paths', () => {
       expect(text).not.toContain('re-reads it for free');
     });
 
+    it('--items and --requests print not saved in place of the report id, and exit 1', async () => {
+      await breakSaves();
+      for (const view of [['--items', 'lcp-discovery-insight'], ['--requests']]) {
+        out.length = 0;
+        expect(await main([URL_, ...view, '--runs', '1'], all())).toBe(1);
+        const text = out.join('');
+        expect(text).toContain('not saved: the report could not be stored');
+        expect(text).not.toMatch(/reportId \d{4}-/);
+      }
+    });
+
     it('--no-save is not a failed save: exit 0, as before', async () => {
       await breakSaves();
       expect(await main([URL_, '--no-save', '--runs', '1'], all())).toBe(0);

@@ -1001,7 +1001,12 @@ function openReport(report: AggregatedReport, validity: MeasurementValidity, use
   return lines;
 }
 
-function renderEvidence(report: AggregatedReport, options: CliOptions, validity: MeasurementValidity): string {
+function renderEvidence(
+  report: AggregatedReport,
+  options: CliOptions,
+  validity: MeasurementValidity,
+  unsaved = false,
+): string {
   const useColor = colorEnabled();
   const width = termWidth();
   const lines: string[] = openReport(report, validity, useColor);
@@ -1044,7 +1049,7 @@ function renderEvidence(report: AggregatedReport, options: CliOptions, validity:
   }
 
   lines.push('');
-  lines.push(paint('dim', `reportId ${report.reportId}`, useColor));
+  lines.push(paint('dim', unsaved ? NOT_SAVED : `reportId ${report.reportId}`, useColor));
   lines.push('');
   return lines.join('\n');
 }
@@ -1099,7 +1104,7 @@ function renderHuman(
   validity: MeasurementValidity,
   unsaved = false,
 ): string {
-  if (options.items || options.requests) return renderEvidence(report, options, validity);
+  if (options.items || options.requests) return renderEvidence(report, options, validity, unsaved);
   if (options.diagnose) return renderDiagnosis(report, options, validity, unsaved);
 
   const useColor = colorEnabled();
