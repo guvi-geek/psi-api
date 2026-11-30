@@ -1090,13 +1090,17 @@ function imageSection(report: AggregatedReport, useColor: boolean): string[] {
   return lines;
 }
 
+/** The line in place of "saved as reportId" when the save failed (#4): there is no id to read back. */
+const NOT_SAVED = 'not saved: the report could not be stored (see the warning above)';
+
 function renderHuman(
   options: CliOptions,
   report: Awaited<ReturnType<typeof runReport>>['report'],
   validity: MeasurementValidity,
+  unsaved = false,
 ): string {
   if (options.items || options.requests) return renderEvidence(report, options, validity);
-  if (options.diagnose) return renderDiagnosis(report, options, validity);
+  if (options.diagnose) return renderDiagnosis(report, options, validity, unsaved);
 
   const useColor = colorEnabled();
   const insights = filterInsights(report.insights, filtersFrom(options));
@@ -1174,7 +1178,7 @@ function renderHuman(
   }
 
   lines.push('');
-  lines.push(paint('dim', `saved as reportId ${report.reportId}`, useColor));
+  lines.push(paint('dim', unsaved ? NOT_SAVED : `saved as reportId ${report.reportId}`, useColor));
   lines.push('');
   return lines.join('\n');
 }
@@ -1186,7 +1190,12 @@ function renderHuman(
  * but not "what should I work on". Ranking by raw savings optimises whatever is
  * biggest; ranking against the metrics that actually fail optimises the page.
  */
-function renderDiagnosis(report: AggregatedReport, options: CliOptions, validity: MeasurementValidity): string {
+function renderDiagnosis(
+  report: AggregatedReport,
+  options: CliOptions,
+  validity: MeasurementValidity,
+  unsaved = false,
+): string {
   const useColor = colorEnabled();
   const diagnosis = diagnoseReport(report, {
     filters: {
@@ -1365,7 +1374,7 @@ function renderDiagnosis(report: AggregatedReport, options: CliOptions, validity
   }
 
   lines.push('');
-  lines.push(paint('dim', `saved as reportId ${report.reportId}`, useColor));
+  lines.push(paint('dim', unsaved ? NOT_SAVED : `saved as reportId ${report.reportId}`, useColor));
   lines.push('');
   return lines.join('\n');
 }
@@ -1697,7 +1706,10 @@ function showCategory(
   report: AggregatedReport,
   categories: ReportCategories | null,
   warnings: string[],
+  saved?: boolean,
 ): number {
+  // Only a measurement that asked to save and could not is unsaved; a stored report read back is saved.
+  const unsaved = saved === false && !options.noSave;
   const category = options.category as CategoryId;
   const check = categories?.[category];
   if (!check) {
@@ -1708,8 +1720,9 @@ function showCategory(
   }
   for (const warning of warnings) process.stderr.write(`${paint('yellow', 'warning', false)}: ${warning}\n`);
   if (options.json) {
-    process.stdout.write(`${JSON.stringify({ reportId: report.reportId, category, ...check }, null, 2)}\n`);
-    return 0;
+    const savedField = saved === undefined ? {} : { saved };
+    process.stdout.write(`${JSON.stringify({ reportId: report.reportId, category, ...check, ...savedField }, null, 2)}\n`);
+    return unsaved ? 1 : 0;
   }
   const useColor = colorEnabled();
   const flag = Object.keys(CATEGORY_FLAGS).find((key) => CATEGORY_FLAGS[key] === category);
@@ -1721,6 +1734,8 @@ function showCategory(
   if (!options.reportId) {
     if (options.noSave) {
       lines.push(paint('dim', 'not saved (--no-save)', useColor));
+    } else if (unsaved) {
+      lines.push(paint('dim', NOT_SAVED, useColor));
     } else {
       lines.push(paint('dim', `saved as reportId ${report.reportId}`, useColor));
       lines.push(paint('dim', `--reportId ${report.reportId} ${flag} re-reads it for free (no PSI call)`, useColor));
@@ -1728,7 +1743,7 @@ function showCategory(
     lines.push('');
   }
   process.stdout.write(`${lines.join('\n')}\n`);
-  return 0;
+  return unsaved ? 1 : 0;
 }
 
 export async function main(argv = process.argv.slice(2), deps: CliDeps = {}): Promise<number> {
@@ -1752,6 +1767,8 @@ export async function main(argv = process.argv.slice(2), deps: CliDeps = {}): Pr
     let runs: Awaited<ReturnType<typeof loadRuns>> = null;
     // The other categories, read in the same calls; only a category view uses them.
     let categories: ReportCategories | null = null;
+    // Set only when this command measured: undefined for a stored report read back.
+    let saved: boolean | undefined;
 
     if (options.reportId) {
       report = await loadStoredReport(options.reportId);
@@ -1790,10 +1807,13 @@ export async function main(argv = process.argv.slice(2), deps: CliDeps = {}): Pr
       report = result.report;
       runs = result.runs;
       categories = result.categories;
+      saved = result.saved;
       warnings.push(...result.warnings);
     }
+    // A save was asked for and failed: the output still shows the measurement, and the exit code says it is not stored (#4).
+    const unsaved = saved === false && !options.noSave;
 
-    if (options.category) return showCategory(options, report, categories, warnings);
+    if (options.category) return showCategory(options, report, categories, warnings, saved);
 
     const validity = assessMeasurement({ report, runs, warnings });
 
@@ -1821,16 +1841,17 @@ export async function main(argv = process.argv.slice(2), deps: CliDeps = {}): Pr
             validity,
             ...(diagnosis ? { diagnosis } : {}),
             warnings,
+            ...(saved === undefined ? {} : { saved }),
           },
           null,
           2,
         )}\n`,
       );
     } else {
-      process.stdout.write(`${renderHuman(options, report, validity)}\n`);
+      process.stdout.write(`${renderHuman(options, report, validity, unsaved)}\n`);
     }
 
-    return 0;
+    return unsaved ? 1 : 0;
   } catch (error) {
     if (error instanceof UrlValidationError) {
       process.stderr.write(`error: ${error.message}\n`);

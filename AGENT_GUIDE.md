@@ -968,7 +968,7 @@ npm run --silent psi -- --reportId 2026-09-29T05-45-30Z-mobile \
 Useful flags: `--strategy desktop`, `--stat mean`, `--limit N`, `--search "third-party"`,
 `--minSavingsMs 500`, `--minFirstPartyRatio 0.5`, `--sortBy firstPartyShare`,
 `--id lcp-discovery-insight,image-delivery-insight`, `--no-save`, `--reanalyze`, `--help`.
-Exit code is `0` on success and `1` on error.
+Exit code is `0` on success and `1` on error. A measurement that could not be saved also exits `1`, after printing the report with `not saved` in place of the reportId line, and `"saved": false` in `--json`: measure again rather than read back a report id that is not stored.
 
 #### 5.7.1 `--json` — everything the text view leaves out
 

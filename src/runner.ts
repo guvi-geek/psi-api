@@ -231,7 +231,7 @@ export async function runReport(options: RunnerOptions): Promise<RunnerResult> {
     } catch (error) {
       runWarnings.push(
         `Measured, but the report could not be saved: ${error instanceof Error ? error.message : String(error)}. ` +
-          'It is shown here only and is gone when the server restarts.',
+          'It is shown here only and is not stored.',
       );
     }
   }

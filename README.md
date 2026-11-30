@@ -485,7 +485,7 @@ It reports two different corrections separately. A **recovered** figure is a rea
 
 A rebuild only ever *fills in* a missing savings figure. A figure Lighthouse already supplied is never overwritten, because it may have come from a rollup that does not survive normalization and cannot be reconstructed — replacing a precise number with a row-derived approximation would be a downgrade. `runs.json` is left untouched so a rebuild can always be redone.
 
-Exit code is `0` on success, `1` on error — so `npm run --silent psi -- <url> --runs 3 || echo "failed"` works in a script.
+Exit code is `0` on success, `1` on error — so `npm run --silent psi -- <url> --runs 3 || echo "failed"` works in a script. A measurement whose report could not be saved also exits `1`: it still prints the report, with `not saved` in place of the `saved as reportId` line (and `"saved": false` in `--json`, which has `"saved": true` after a good save), so nothing reads back an id that is not stored. `--no-save` exits `0`.
 
 ### SEO and more
 

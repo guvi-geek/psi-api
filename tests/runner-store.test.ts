@@ -69,7 +69,7 @@ describe('runReport with a store', () => {
     expect(result.dir).toBeUndefined();
     expect(categoriesSaved).toBe(false);
     expect(result.warnings).toContain(
-      'Measured, but the report could not be saved: tunnel dropped. It is shown here only and is gone when the server restarts.',
+      'Measured, but the report could not be saved: tunnel dropped. It is shown here only and is not stored.',
     );
   });
 

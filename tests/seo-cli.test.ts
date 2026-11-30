@@ -1,5 +1,5 @@
 /** The category flags on the CLI (--seo, --accessibility, --best-practices, --agentic): parsing, the text view, and their paths with a fake PSI; and --seoId / --seoList for older saved checks. */
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -373,6 +373,54 @@ describe('the category views and the --seoId / --seoList paths', () => {
     expect(await main([URL_, '--seo', '--no-save', '--runs', '1'], all())).toBe(0);
     expect(out.join('')).toContain('not saved (--no-save)');
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  describe('a save that fails (#4)', () => {
+    // A data folder that is a file: every save under it fails, as an unwritable PSI_DATA_DIR does.
+    const breakSaves = async () => {
+      const blocked = path.join(dir, 'not-a-folder');
+      await writeFile(blocked, '');
+      process.env.PSI_DATA_DIR = blocked;
+    };
+
+    it('still shows the measurement, says it is not saved, and exits 1', async () => {
+      await breakSaves();
+      expect(await main([URL_, '--runs', '1'], all())).toBe(1);
+      const text = out.join('');
+      expect(text).toContain('FINDINGS');
+      expect(text).toContain('not saved: the report could not be stored (see the warning above)');
+      expect(text).not.toContain('saved as reportId');
+      expect(err.join('')).toMatch(/warning: Measured, but the report could not be saved: .*It is shown here only and is not stored\./);
+    });
+
+    it('--json carries saved: false, and a good save carries saved: true', async () => {
+      await breakSaves();
+      expect(await main([URL_, '--json', '--runs', '1'], all())).toBe(1);
+      expect(JSON.parse(out.join(''))).toMatchObject({ saved: false });
+      process.env.PSI_DATA_DIR = dir;
+      out.length = 0;
+      expect(await main([URL_, '--json', '--runs', '1'], all())).toBe(0);
+      const report = JSON.parse(out.join(''));
+      expect(report.saved).toBe(true);
+      // Reading a stored report back is unchanged: no saved field.
+      out.length = 0;
+      expect(await main(['--reportId', report.reportId, '--json'], all())).toBe(0);
+      expect(JSON.parse(out.join(''))).not.toHaveProperty('saved');
+    });
+
+    it('a category view prints not saved without the --reportId hint, and exits 1', async () => {
+      await breakSaves();
+      expect(await main([URL_, '--seo', '--runs', '1'], all())).toBe(1);
+      const text = out.join('');
+      expect(text).toContain(`SEO  ${URL_}`);
+      expect(text).toContain('not saved: the report could not be stored');
+      expect(text).not.toContain('re-reads it for free');
+    });
+
+    it('--no-save is not a failed save: exit 0, as before', async () => {
+      await breakSaves();
+      expect(await main([URL_, '--no-save', '--runs', '1'], all())).toBe(0);
+    });
   });
 
   it('a report from before runs read every category says so', async () => {
