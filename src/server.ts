@@ -27,7 +27,7 @@ import { InsufficientRunsError, MAX_RUNS, runReport } from './runner.js';
 import { UrlValidationError } from './psiClient.js';
 import { SearchTooSlowError, type ReportStore } from './report-store.js';
 import { closeMongo, connectMongo } from './db/mongo.js';
-import { checkIndexes, MongoStore } from './db/mongo-store.js';
+import { checkIndexes, fillMissingSummaries, MongoStore, SUMMARY_SYNC_MS } from './db/mongo-store.js';
 import { diffReanalyzed, reanalyze, type ReanalyzeDelta } from './reanalyze.js';
 import { loadTargets } from './targets.js';
 import { assessMeasurement } from './validity.js';
@@ -660,7 +660,13 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
         process.exit(1);
       }
       if (missing.length > 0) {
-        console.error(`psi-api: MongoDB is missing ${missing.length} index(es): ${missing.join('; ')}. Run npm run db:indexes once, then start again.`);
+        // The summaries index is new in d60fb69: say that the report list is then filled from reports (#16).
+        const summaries = missing.some((name) => name.startsWith('summaries '))
+          ? ' The server then adds every stored report to the report list at start (npm run db:backfill-summaries does the same by hand).'
+          : '';
+        console.error(
+          `psi-api: MongoDB is missing ${missing.length} index(es): ${missing.join('; ')}. Run npm run db:indexes once, then start again.${summaries}`,
+        );
         process.exit(1);
       }
     })
@@ -678,6 +684,24 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
         .listen({ port, host })
         .then(() => {
           app.log.info({ host, port }, 'psi-api listening, reports in MongoDB');
+          // Reports with no list entry (saved by an older server on the shared database, or whose entry
+          // failed to write) are added to summaries: now, then every 10 minutes (#16, #17, #19).
+          // It only adds; with nothing missing, a check is two metadata counts.
+          let syncing = false;
+          const sync = async () => {
+            if (syncing) return;
+            syncing = true;
+            try {
+              const added = await fillMissingSummaries();
+              if (added > 0) app.log.info(`added ${added} stored report(s) missing from the report list`);
+            } catch (error) {
+              app.log.warn(`could not add missing reports to the report list: ${error instanceof Error ? error.message : String(error)}`);
+            } finally {
+              syncing = false;
+            }
+          };
+          void sync();
+          setInterval(() => void sync(), SUMMARY_SYNC_MS).unref();
           if (existsSync(path.join(DEFAULT_WEB_DIR, 'index.html'))) {
             app.log.info(`UI ready at http://${host}:${port}/`);
           }

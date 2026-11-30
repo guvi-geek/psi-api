@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runReport } from '../src/runner.js';
-import { FileStore } from '../src/report-store.js';
+import { FileStore, SummaryNotSavedError } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +71,28 @@ describe('runReport with a store', () => {
     expect(result.warnings).toContain(
       'Measured, but the report could not be saved: tunnel dropped. It is shown here only and is not stored.',
     );
+  });
+
+  it('counts the report as saved, and saves its categories, when only its list entry failed (#19)', async () => {
+    let categoriesSaved = false;
+    class NoListEntry extends FileStore {
+      override async saveReport(...args: Parameters<FileStore['saveReport']>) {
+        const { location } = await super.saveReport(...args);
+        throw new SummaryNotSavedError(location, new Error('connection reset'));
+      }
+      override async saveCategories(): Promise<void> {
+        categoriesSaved = true;
+      }
+    }
+    const result = await runReport({ url: 'https://www.guvi.in/zen-class/', runs: 2, apiKey: 'k', fetchImpl, sleepImpl: async () => {}, store: new NoListEntry(dir) });
+    expect(result.saved).toBe(true);
+    expect(result.dir).toBe(path.join(dir, 'www.guvi.in', result.report.reportId));
+    expect(categoriesSaved).toBe(true);
+    expect(result.warnings).toContain(
+      'Stored, but not in the report list yet: its list entry could not be written: connection reset. The server adds it to the list within 10 minutes.',
+    );
+    // Not the not-saved warning, which the server and the UI read as a lost report.
+    expect(result.warnings.some((warning) => warning.startsWith('Measured, but'))).toBe(false);
   });
 
   it('saves on the second try after one failed write', async () => {

@@ -124,6 +124,11 @@ export async function atomicUpsert<T extends Document>(
   return collection<T>(db, name).updateOne(filter, change, { upsert: true });
 }
 
+/** A collection's document count from its metadata: no scan, so cheap to check often. */
+export function estimatedCount(db: string, name: string) {
+  return collection(db, name).estimatedDocumentCount();
+}
+
 export function count<T extends Document>(db: string, name: string, filter: Filter<T> = {}) {
   return collection<T>(db, name).countDocuments(filter);
 }

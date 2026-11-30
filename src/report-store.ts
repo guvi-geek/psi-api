@@ -35,10 +35,37 @@ export interface ReportSummary {
   targetsTotal: number;
 }
 
+/**
+ * The report and its runs are stored, but its list entry is not (#19). The
+ * report is saved; the server adds the missing entry within minutes.
+ */
+export class SummaryNotSavedError extends Error {
+  constructor(
+    readonly location: string,
+    cause: unknown,
+  ) {
+    super(`its list entry could not be written: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = 'SUMMARY_NOT_SAVED';
+  }
+}
+
+/**
+ * A search that starts like a report id ("2026-11-27T10-…"), put in the id's own
+ * case (capital T and Z, the rest lower case); null for any other search. Such a
+ * search matches the start of the id, which the reportId index answers (#18).
+ */
+export function idPrefix(q: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}/.test(q)) return null;
+  const chars = q.toLowerCase().split('');
+  if (chars[10] === 't') chars[10] = 'T';
+  if (chars[19] === 'z') chars[19] = 'Z';
+  return chars.join('');
+}
+
 /** A list search that ran past its time limit. The server answers it with a 400. */
 export class SearchTooSlowError extends Error {
   constructor(seconds: number) {
-    super(`The search took longer than ${seconds} seconds. Try a longer part of the address or id.`);
+    super(`The search took longer than ${seconds} seconds. Search by the start of the report id, or a shorter part of the address.`);
     this.name = 'SEARCH_TOO_SLOW';
   }
 }
@@ -57,7 +84,10 @@ export interface ListOptions {
 export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url'>, options: ListOptions): boolean {
   if (options.before !== undefined && !(summary.reportId < options.before)) return false;
   if (options.q) {
-    // The page address or the report id (which holds the strategy), ignoring case (#13).
+    // The start of the report id for a search shaped like one (#18), as MongoStore matches it.
+    const prefix = idPrefix(options.q);
+    if (prefix !== null) return summary.reportId.startsWith(prefix);
+    // Otherwise the page address or the report id (which holds the strategy), ignoring case (#13).
     const needle = options.q.toLowerCase();
     if (!summary.url.toLowerCase().includes(needle) && !summary.reportId.toLowerCase().includes(needle)) return false;
   }

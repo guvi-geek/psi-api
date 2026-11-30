@@ -14,8 +14,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
-import { closeMongo, connectMongo, count, getDBName, indexesOf, isNamespaceNotFound } from '../src/db/mongo.js';
-import { COLLECTIONS, MongoStore } from '../src/db/mongo-store.js';
+import { closeMongo, connectMongo, count, findOne, getDBName, indexesOf, isNamespaceNotFound, update } from '../src/db/mongo.js';
+import { COLLECTIONS, fillMissingSummaries, listFilter, MongoStore } from '../src/db/mongo-store.js';
 import { buildServer } from '../src/server.js';
 import { makeReport } from './helpers.js';
 import type { AggregatedReport, NormalizedReport } from '../src/types.js';
@@ -62,6 +62,49 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     expect(isNamespaceNotFound({ code: 26, codeName: 'NamespaceNotFound' })).toBe(true);
     expect(isNamespaceNotFound({ code: 13, codeName: 'Unauthorized' })).toBe(false);
     expect(isNamespaceNotFound(new Error('connection closed'))).toBe(false);
+  });
+
+  it('adds the list entry of a report that has none, and never changes one that exists (#16, #17, #19)', async () => {
+    const db = getDBName();
+    const listedId = freshId();
+    const { report, runs } = storedReport(listedId);
+    await store.saveReport(report, runs);
+    // An older server's save: the same report under another id, in reports only.
+    const unlistedId = freshId('desktop');
+    const doc = (await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: listedId }))!;
+    const { _id, ...fields } = doc;
+    const summary = { ...(fields.summary as object), reportId: unlistedId };
+    const text = JSON.stringify({ ...JSON.parse(fields.report as string), reportId: unlistedId });
+    await update(db, COLLECTIONS.reports, { reportId: unlistedId }, { ...fields, reportId: unlistedId, report: text, summary }, { upsert: true });
+    expect(await store.listSummaries({ q: unlistedId })).toEqual([]);
+    // A list entry that differs from its report, as one written after the batch was read.
+    await update(db, COLLECTIONS.summaries, { reportId: listedId }, { 'summary.score': 1 });
+
+    expect(await fillMissingSummaries({ all: true })).toBeGreaterThanOrEqual(1);
+    expect((await store.listSummaries({ q: unlistedId })).map((entry) => entry.reportId)).toEqual([unlistedId]);
+    expect((await store.listSummaries({ q: listedId }))[0]!.score).toBe(1);
+    // Nothing is missing now, so a second pass adds nothing for these two.
+    await fillMissingSummaries({ all: true });
+    expect(await count(db, COLLECTIONS.summaries, { reportId: { $in: [listedId, unlistedId] } })).toBe(2);
+  });
+
+  it('answers a search shaped like a report id from the reportId index, with no scan (#18)', async () => {
+    const reportId = freshId();
+    const { report, runs } = storedReport(reportId);
+    await store.saveReport(report, runs);
+    expect((await store.listSummaries({ q: reportId.toLowerCase(), limit: 5 })).map((entry) => entry.reportId)).toEqual([reportId]);
+    const client = await connectMongo();
+    const plan = await client
+      .db(getDBName())
+      .collection(COLLECTIONS.summaries)
+      .find(listFilter({ q: reportId.toLowerCase() }))
+      .sort({ reportId: -1 })
+      .limit(5)
+      .explain('executionStats');
+    expect(JSON.stringify(plan.queryPlanner?.winningPlan ?? plan)).not.toContain('COLLSCAN');
+    // The index bounds hold only ids that start with it: a handful of keys, not the whole index.
+    expect(plan.executionStats.totalKeysExamined).toBeLessThanOrEqual(5);
+    expect(plan.executionStats.totalDocsExamined).toBeLessThanOrEqual(1);
   });
 
   it('reads back exactly the report, runs and categories it saved', async () => {

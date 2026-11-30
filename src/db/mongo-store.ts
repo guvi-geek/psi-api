@@ -7,12 +7,21 @@
  * non-finite number becomes null exactly as JSON makes it. The fields the code
  * filters and sorts on sit beside the text as plain values.
  *
- * Writes are inserts and `$set` upserts only. Nothing here deletes.
+ * Writes are inserts, `$set` upserts and add-only (`$setOnInsert`) upserts. Nothing here deletes.
  */
 import type { AggregatedReport, NormalizedReport } from '../types.js';
 import type { ReportCategories } from '../categories.js';
-import { hostKey, SearchTooSlowError, summarize, type ListOptions, type ReportStore, type ReportSummary } from '../report-store.js';
-import { find, findOne, getDBName, indexesOf, update } from './mongo.js';
+import {
+  hostKey,
+  idPrefix,
+  SearchTooSlowError,
+  summarize,
+  SummaryNotSavedError,
+  type ListOptions,
+  type ReportStore,
+  type ReportSummary,
+} from '../report-store.js';
+import { atomicUpsert, estimatedCount, find, findOne, getDBName, indexesOf, update } from './mongo.js';
 
 export const COLLECTIONS = { reports: 'reports', runs: 'runs', categories: 'categories', summaries: 'summaries' } as const;
 
@@ -108,6 +117,77 @@ function reportFields(report: AggregatedReport) {
   };
 }
 
+/**
+ * The summaries filter for one list page. A search shaped like a report id matches the
+ * start of the id, case-sensitive, so the reportId index answers it (#18). Any other
+ * search matches the page address or the id anywhere, ignoring case (#13).
+ */
+export function listFilter(options: ListOptions): Record<string, unknown> {
+  const filter: Record<string, unknown> = {};
+  const id: Record<string, unknown> = {};
+  if (options.before !== undefined) id.$lt = options.before;
+  const prefix = options.q ? idPrefix(options.q) : null;
+  if (prefix !== null) id.$regex = `^${escapeRegex(prefix)}`;
+  if (Object.keys(id).length > 0) filter.reportId = id;
+  if (options.q && prefix === null) {
+    const pattern = { $regex: escapeRegex(options.q), $options: 'i' };
+    filter.$or = [{ url: pattern }, { reportId: pattern }];
+  }
+  return filter;
+}
+
+/** How often the server adds list entries missing from summaries (#17). */
+export const SUMMARY_SYNC_MS = 10 * 60 * 1000;
+
+/**
+ * Adds a summary for each report that has none: one saved by a server from before
+ * summaries existed, or whose list entry failed to write (#16, #17, #19). It only adds
+ * (`$setOnInsert`): an entry that exists is never changed, so it cannot put back an old
+ * score. Unless `all`, it first compares the two collection counts (metadata, no scan)
+ * and stops when nothing is missing. Returns how many it added.
+ */
+export async function fillMissingSummaries(options: { all?: boolean; batch?: number } = {}): Promise<number> {
+  const db = getDBName();
+  const batch = options.batch ?? 500;
+  if (!options.all) {
+    const [summaries, reports] = await Promise.all([
+      estimatedCount(db, COLLECTIONS.summaries),
+      estimatedCount(db, COLLECTIONS.reports),
+    ]);
+    if (summaries >= reports) return 0;
+  }
+  let after = '';
+  let added = 0;
+  for (;;) {
+    const page = await find<ReportDoc>(db, COLLECTIONS.reports, after ? { reportId: { $gt: after } } : {}, {
+      projection: { reportId: 1 },
+      sort: { reportId: 1 },
+      limit: batch,
+    });
+    if (page.length === 0) break;
+    after = page[page.length - 1]!.reportId;
+    const ids = page.map((doc) => doc.reportId);
+    const listed = await find<SummaryDoc>(db, COLLECTIONS.summaries, { reportId: { $in: ids } }, { projection: { reportId: 1 } });
+    const have = new Set(listed.map((doc) => doc.reportId));
+    const missing = ids.filter((reportId) => !have.has(reportId));
+    if (missing.length === 0) continue;
+    const reports = await find<ReportDoc>(db, COLLECTIONS.reports, { reportId: { $in: missing } }, {
+      projection: { reportId: 1, url: 1, summary: 1 },
+    });
+    for (const doc of reports) {
+      if (!doc.summary) continue;
+      try {
+        const result = await atomicUpsert<SummaryDoc>(db, COLLECTIONS.summaries, { reportId: doc.reportId }, { url: doc.url, summary: doc.summary });
+        added += result.upsertedCount;
+      } catch (error) {
+        // Another writer added it first: the entry is there, which is all this wants.
+        if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
+      }
+    }
+  }
+  return added;
+}
+
 /** MongoDB's answer when maxTimeMS ran out (error 50, MaxTimeMSExpired). */
 function isTimeLimit(error: unknown): boolean {
   const { code, codeName } = (error ?? {}) as { code?: unknown; codeName?: unknown };
@@ -147,9 +227,15 @@ export class MongoStore implements ReportStore {
       { reportId: report.reportId, ...reportFields(report), savedAt: new Date().toISOString() },
       { upsert: true },
     );
+    const location = `mongodb ${db}.${COLLECTIONS.reports}`;
     // Last: the list reads summaries, so a report shows up only once everything it needs is stored.
-    await saveSummary(db, report);
-    return { reportId: report.reportId, location: `mongodb ${db}.${COLLECTIONS.reports}` };
+    // The report is stored by now, so a failure here says so rather than "not saved" (#19).
+    try {
+      await saveSummary(db, report);
+    } catch (error) {
+      throw new SummaryNotSavedError(location, error);
+    }
+    return { reportId: report.reportId, location };
   }
 
   async updateReport(report: AggregatedReport): Promise<void> {
@@ -199,13 +285,7 @@ export class MongoStore implements ReportStore {
     // The sort walks the unique reportId index, so a page reads only that page.
     // It reads the small summaries collection, never the report text: a search that has to scan
     // reads only small documents, and is stopped after SEARCH_MAX_MS.
-    const filter: Record<string, unknown> = {};
-    if (options.before !== undefined) filter.reportId = { $lt: options.before };
-    if (options.q) {
-      // The page address or the report id, as the FileStore's matchesList does (#13).
-      const pattern = { $regex: escapeRegex(options.q), $options: 'i' };
-      filter.$or = [{ url: pattern }, { reportId: pattern }];
-    }
+    const filter = listFilter(options);
     try {
       const docs = await find<SummaryDoc>(getDBName(), COLLECTIONS.summaries, filter, {
         projection: { summary: 1 },

@@ -34,7 +34,8 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
     let live = true;
     generation.current += 1;
     const loading = generation.current;
-    // A newer search cancels this request, so old searches do not pile up on the server.
+    // A newer search cancels this request in the browser, so its late answer is ignored.
+    // The query itself still runs on the server, stopped after 2 seconds at most.
     const request = new AbortController();
     api<Page>(reportsPath({ q: search }), { signal: request.signal })
       .then((page) => {

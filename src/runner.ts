@@ -12,7 +12,7 @@ import { PsiError, runPsiCall, validateTargetUrl, type RetryInfo } from './psiCl
 import { isPageNotFound, isUnreachableMessage } from './validity.js';
 import { applyTargets, loadTargets, type Targets } from './targets.js';
 import { makeReportId } from './storage.js';
-import { FileStore, type ReportStore } from './report-store.js';
+import { FileStore, SummaryNotSavedError, type ReportStore } from './report-store.js';
 
 export const MAX_RUNS = 40;
 export const DEFAULT_RUNS = 10;
@@ -229,10 +229,17 @@ export async function runReport(options: RunnerOptions): Promise<RunnerResult> {
       dir = (await saveWithRetry(() => store.saveReport(aggregated, ordered))).location;
       saved = true;
     } catch (error) {
-      runWarnings.push(
-        `Measured, but the report could not be saved: ${error instanceof Error ? error.message : String(error)}. ` +
-          'It is shown here only and is not stored.',
-      );
+      if (error instanceof SummaryNotSavedError) {
+        // The report and its runs are stored; only its list entry is missing, and the server adds it (#19).
+        dir = error.location;
+        saved = true;
+        runWarnings.push(`Stored, but not in the report list yet: ${error.message}. The server adds it to the list within 10 minutes.`);
+      } else {
+        runWarnings.push(
+          `Measured, but the report could not be saved: ${error instanceof Error ? error.message : String(error)}. ` +
+            'It is shown here only and is not stored.',
+        );
+      }
     }
   }
   if (saved) {

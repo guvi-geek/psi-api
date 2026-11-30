@@ -11,8 +11,8 @@ import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
 import { saveReport } from '../src/storage.js';
 import { buildServer } from '../src/server.js';
-import { FileStore, matchesList, SearchTooSlowError } from '../src/report-store.js';
-import { missingIndexes, REQUIRED_INDEXES } from '../src/db/mongo-store.js';
+import { FileStore, idPrefix, matchesList, SearchTooSlowError } from '../src/report-store.js';
+import { listFilter, missingIndexes, REQUIRED_INDEXES } from '../src/db/mongo-store.js';
 import { reportsPath } from '../web/src/run.js';
 import { makeReport } from './helpers.js';
 
@@ -120,6 +120,23 @@ describe('GET /reports, a page at a time', () => {
     await slow.close();
     expect(response.statusCode).toBe(400);
     expect(response.json()).toMatchObject({ error: { code: 'SEARCH_TOO_SLOW' } });
+  });
+
+  it('matches a search shaped like a report id at the start of the id, in any case (#18)', async () => {
+    expect(idPrefix('2026-11-27t10-05-00z-MOBILE')).toBe('2026-11-27T10-05-00Z-mobile');
+    expect(idPrefix('2026-11-27')).toBe('2026-11-27');
+    expect(idPrefix('zen-class')).toBeNull();
+    expect(idPrefix('T10-02')).toBeNull();
+    const byStart = (await app.inject({ method: 'GET', url: '/reports?q=2026-11-27t10-0' })).json();
+    expect(ids(byStart)).toEqual(newestFirst);
+    const one = (await app.inject({ method: 'GET', url: `/reports?q=${IDS[4]!.toLowerCase()}` })).json();
+    expect(ids(one)).toEqual([IDS[4]]);
+    // An id inside another id's text does not count: only the start.
+    expect(matchesList({ reportId: 'x-2026-11-27T10', url: 'https://x.test/' }, { q: '2026-11-27' })).toBe(false);
+    // The MongoDB filter: the start of the id, case-sensitive, so the reportId index serves it.
+    expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' } });
+    const text = { $regex: 'a\\.b', $options: 'i' };
+    expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }] });
   });
 
   it('refuses a limit out of range', async () => {

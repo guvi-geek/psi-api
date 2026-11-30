@@ -1,50 +1,20 @@
 /**
- * The one-time tool that fills the `summaries` collection (#3) for reports
- * stored before it existed: `npm run db:backfill-summaries`. Run it after
- * `npm run db:indexes` and before the server first lists from summaries.
+ * Adds the report list entry (`summaries`) of every stored report that has none:
+ * `npm run db:backfill-summaries`. The server does the same at start and every
+ * 10 minutes, so this is only needed to do it by hand.
  *
- * It reads each report's id, address and list fields (never the report text),
- * a batch at a time in id order, and upserts them. It never deletes, so it is
- * safe to run again: a report already in summaries is written the same.
+ * It only adds (`$setOnInsert`): an entry that exists is never changed, so it is
+ * safe to run while servers are running, and safe to run again. It reads each
+ * report's id, address and list fields, never the report text, and never deletes.
  */
 import 'dotenv/config';
-import { closeMongo, connectMongo, find, getDBName, update } from '../src/db/mongo.js';
-import { COLLECTIONS } from '../src/db/mongo-store.js';
-import type { ReportSummary } from '../src/report-store.js';
-
-const BATCH = 200;
-
-interface ListedReport {
-  reportId: string;
-  url: string;
-  summary: ReportSummary;
-}
+import { closeMongo, connectMongo, getDBName } from '../src/db/mongo.js';
+import { COLLECTIONS, fillMissingSummaries } from '../src/db/mongo-store.js';
 
 async function main(): Promise<void> {
   await connectMongo();
-  const db = getDBName();
-  let after = '';
-  let written = 0;
-  for (;;) {
-    const batch = await find<ListedReport>(db, COLLECTIONS.reports, after ? { reportId: { $gt: after } } : {}, {
-      projection: { reportId: 1, url: 1, summary: 1 },
-      sort: { reportId: 1 },
-      limit: BATCH,
-    });
-    if (batch.length === 0) break;
-    for (const report of batch) {
-      await update<ListedReport>(
-        db,
-        COLLECTIONS.summaries,
-        { reportId: report.reportId },
-        { reportId: report.reportId, url: report.url, summary: report.summary },
-        { upsert: true },
-      );
-      written += 1;
-    }
-    after = batch[batch.length - 1]!.reportId;
-  }
-  console.log(`${db}.${COLLECTIONS.summaries}: ${written} report summar${written === 1 ? 'y' : 'ies'} written (upserts, nothing deleted)`);
+  const added = await fillMissingSummaries({ all: true, batch: 200 });
+  console.log(`${getDBName()}.${COLLECTIONS.summaries}: ${added} missing report summar${added === 1 ? 'y' : 'ies'} added (adds only, never overwrites or deletes)`);
 }
 
 main()
