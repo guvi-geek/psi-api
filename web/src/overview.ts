@@ -101,7 +101,7 @@ export function verdictSummary(report: Report, limit = 4): VerdictSummary {
       };
     });
   return {
-    // "3 of 6" is exactly half, which is not a FAIL.
+    // FAIL when the score misses its target or more than half the targets fail (src/verdict.ts).
     word: verdictWord(gaps),
     failing: failing.length,
     total: gaps.length,

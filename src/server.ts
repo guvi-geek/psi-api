@@ -651,7 +651,14 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
     // Without its unique indexes the list sorts in memory (and fails once large) and ids are not unique.
     // The server never creates them: `npm run db:indexes` does, once per database.
     .then(async () => {
-      const missing = await checkIndexes();
+      let missing: string[];
+      try {
+        missing = await checkIndexes();
+      } catch (error) {
+        // Not a missing index: running db:indexes would not help, so the message says what failed (#15).
+        console.error(`psi-api: cannot read MongoDB indexes: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+      }
       if (missing.length > 0) {
         console.error(`psi-api: MongoDB is missing ${missing.length} index(es): ${missing.join('; ')}. Run npm run db:indexes once, then start again.`);
         process.exit(1);

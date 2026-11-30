@@ -62,9 +62,17 @@ function collection<T extends Document>(db: string, name: string) {
 export async function indexesOf(db: string, name: string): Promise<Array<{ key: Record<string, unknown>; unique?: boolean }>> {
   try {
     return (await collection(db, name).indexes()) as Array<{ key: Record<string, unknown>; unique?: boolean }>;
-  } catch {
-    return [];
+  } catch (error) {
+    // A collection not created yet has no indexes (error 26, NamespaceNotFound). Any other error,
+    // such as a refused permission or a dropped connection, is not "no indexes", so it is thrown (#15).
+    if (isNamespaceNotFound(error)) return [];
+    throw error;
   }
+}
+
+export function isNamespaceNotFound(error: unknown): boolean {
+  const { code, codeName } = (error ?? {}) as { code?: unknown; codeName?: unknown };
+  return code === 26 || codeName === 'NamespaceNotFound';
 }
 
 export function find<T extends Document>(db: string, name: string, filter: Filter<T> = {}, options: FindOptions = {}) {

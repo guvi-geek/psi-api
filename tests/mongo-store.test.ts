@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
-import { closeMongo, connectMongo, count, getDBName } from '../src/db/mongo.js';
+import { closeMongo, connectMongo, count, getDBName, indexesOf, isNamespaceNotFound } from '../src/db/mongo.js';
 import { COLLECTIONS, MongoStore } from '../src/db/mongo-store.js';
 import { buildServer } from '../src/server.js';
 import { makeReport } from './helpers.js';
@@ -55,6 +55,13 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
 
   it('writes to the test database only', () => {
     expect(getDBName()).toBe('PSI-API-test');
+  });
+
+  it('reads a collection not created yet as having no indexes, and only that error (#15)', async () => {
+    expect(await indexesOf(getDBName(), `never-created-${Date.now()}`)).toEqual([]);
+    expect(isNamespaceNotFound({ code: 26, codeName: 'NamespaceNotFound' })).toBe(true);
+    expect(isNamespaceNotFound({ code: 13, codeName: 'Unauthorized' })).toBe(false);
+    expect(isNamespaceNotFound(new Error('connection closed'))).toBe(false);
   });
 
   it('reads back exactly the report, runs and categories it saved', async () => {
@@ -177,7 +184,8 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
       expect(await count(getDBName(), COLLECTIONS.runs, { reportId })).toBe(2);
       expect(await count(getDBName(), COLLECTIONS.categories, { reportId })).toBe(1);
 
-      const list = (await app.inject({ method: 'GET', url: '/reports' })).json();
+      // Its own address, since the shared test database holds other runs' reports, some with later ids.
+      const list = (await app.inject({ method: 'GET', url: `/reports?q=${encodeURIComponent(`?t=${started}`)}` })).json();
       expect(list.reports.find((row: { reportId: string }) => row.reportId === reportId)).toMatchObject({ host: 'www.guvi.in' });
 
       expect((await app.inject({ method: 'GET', url: `/report/${reportId}` })).json().reportId).toBe(reportId);
