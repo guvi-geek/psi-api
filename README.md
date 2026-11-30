@@ -1101,9 +1101,9 @@ The reports the UI has stored in MongoDB, newest first, a page at a time, as `{ 
 | --- | --- | --- |
 | `limit` | `50` | Reports in this page, 1–200. |
 | `before` | — | The previous answer's `next`: the page after it. |
-| `q` | — | Only pages whose address contains this, ignoring case. |
+| `q` | — | Only reports whose page address or report id contains this, ignoring case. |
 
-`next` is `null` on the last page. A search that takes longer than 2 seconds answers 400 with the code `SEARCH_TOO_SLOW`; a longer part of the address narrows it. The web UI's sidebar loads 50, with **Load more** for the next page, and its filter asks with `q`.
+`next` is `null` on the last page. A search that takes longer than 2 seconds answers 400 with the code `SEARCH_TOO_SLOW`; a longer part of the address or id narrows it. The web UI's sidebar loads 50, with **Load more** for the next page, and its filter asks with `q`.
 
 ```bash
 curl "http://127.0.0.1:3939/reports?limit=50"

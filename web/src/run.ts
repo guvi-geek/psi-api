@@ -166,11 +166,9 @@ export interface HostGroup {
  * Groups by host, keeping the server's newest-first order inside each group,
  * and orders the groups by their newest report. `query` matches the URL or id.
  */
-export function groupReports(reports: ReportRow[], query = ''): HostGroup[] {
-  const needle = query.trim().toLowerCase();
+export function groupReports(reports: ReportRow[]): HostGroup[] {
   const groups = new Map<string, ReportRow[]>();
   for (const report of reports) {
-    if (needle && !`${report.url} ${report.reportId} ${report.strategy}`.toLowerCase().includes(needle)) continue;
     const list = groups.get(report.host) ?? [];
     list.push(report);
     groups.set(report.host, list);

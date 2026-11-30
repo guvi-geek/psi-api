@@ -74,6 +74,16 @@ describe('GET /reports, a page at a time', () => {
     expect(paged.next).not.toBeNull();
   });
 
+  it('also matches the report id, so a pasted id or a strategy finds its report (#13)', async () => {
+    const byId = (await app.inject({ method: 'GET', url: `/reports?q=${IDS[5]!.toUpperCase()}` })).json();
+    expect(ids(byId)).toEqual([IDS[5]]);
+    const byMinute = (await app.inject({ method: 'GET', url: '/reports?q=T10-02' })).json();
+    expect(ids(byMinute)).toEqual([IDS[2]]);
+    const byStrategy = (await app.inject({ method: 'GET', url: '/reports?q=desktop' })).json();
+    expect(ids(byStrategy)).toEqual([]);
+    expect(matchesList({ reportId: 'x-mobile-1', url: 'https://x.test/' }, { q: 'MOBILE' })).toBe(true);
+  });
+
   it('answers a search that ran too long with a 400 the sidebar can show', async () => {
     class SlowStore extends FileStore {
       override async listSummaries(): Promise<never> {

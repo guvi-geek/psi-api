@@ -201,7 +201,11 @@ export class MongoStore implements ReportStore {
     // reads only small documents, and is stopped after SEARCH_MAX_MS.
     const filter: Record<string, unknown> = {};
     if (options.before !== undefined) filter.reportId = { $lt: options.before };
-    if (options.q) filter.url = { $regex: escapeRegex(options.q), $options: 'i' };
+    if (options.q) {
+      // The page address or the report id, as the FileStore's matchesList does (#13).
+      const pattern = { $regex: escapeRegex(options.q), $options: 'i' };
+      filter.$or = [{ url: pattern }, { reportId: pattern }];
+    }
     try {
       const docs = await find<SummaryDoc>(getDBName(), COLLECTIONS.summaries, filter, {
         projection: { summary: 1 },

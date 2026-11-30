@@ -38,7 +38,7 @@ export interface ReportSummary {
 /** A list search that ran past its time limit. The server answers it with a 400. */
 export class SearchTooSlowError extends Error {
   constructor(seconds: number) {
-    super(`The search took longer than ${seconds} seconds. Try a longer part of the address.`);
+    super(`The search took longer than ${seconds} seconds. Try a longer part of the address or id.`);
     this.name = 'SEARCH_TOO_SLOW';
   }
 }
@@ -56,7 +56,11 @@ export interface ListOptions {
 /** The list filter both stores apply, so a page reads the same from files and MongoDB. */
 export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url'>, options: ListOptions): boolean {
   if (options.before !== undefined && !(summary.reportId < options.before)) return false;
-  if (options.q && !summary.url.toLowerCase().includes(options.q.toLowerCase())) return false;
+  if (options.q) {
+    // The page address or the report id (which holds the strategy), ignoring case (#13).
+    const needle = options.q.toLowerCase();
+    if (!summary.url.toLowerCase().includes(needle) && !summary.reportId.toLowerCase().includes(needle)) return false;
+  }
   return true;
 }
 

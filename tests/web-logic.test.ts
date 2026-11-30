@@ -139,12 +139,6 @@ describe('groupReports', () => {
     expect(groups.map((group) => group.host)).toEqual(['a.com', 'b.com']);
     expect(groups[0]!.reports.map((report) => report.reportId)).toEqual(['c', 'a']);
   });
-
-  it('filters on URL, id or strategy, case-insensitive', () => {
-    expect(groupReports(reports, 'B.COM').map((group) => group.host)).toEqual(['b.com']);
-    expect(groupReports(reports, 'desktop')[0]!.reports.map((report) => report.reportId)).toEqual(['a']);
-    expect(groupReports(reports, 'nothing-matches')).toEqual([]);
-  });
 });
 
 describe('measuredAt', () => {
