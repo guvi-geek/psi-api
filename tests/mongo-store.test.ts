@@ -107,6 +107,8 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     await store.saveReport(report, runs);
     await store.updateReport({ ...report, stat: 'mean' });
     expect((await store.loadReport(reportId))?.stat).toBe('mean');
+    // The list reads summaries, so the update rewrites its entry there too.
+    expect((await store.listSummaries({ q: reportId })).map((summary) => summary.stat)).toEqual(['mean']);
     expect(await store.loadRuns(reportId)).toHaveLength(3);
     await expect(store.updateReport({ ...report, reportId: freshId() })).rejects.toThrow(/no stored report/);
   });
