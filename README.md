@@ -39,6 +39,7 @@ npm install
 cp .env.example .env    # then paste your key, and MONGODB_URI for the web UI
 npm test
 npm run db:indexes      # once per database, before the web UI first uses it
+npm run db:backfill-summaries   # once, on a database that has reports from before the summaries collection
 ```
 
 ### Getting a PSI API key
@@ -126,7 +127,7 @@ npm run ui    # builds the UI, then serves it and the API at http://127.0.0.1:39
 
 A dark web UI for everything the CLI does. It is a static Next.js export in `web/`, served by the same server as the [HTTP API](#http-server-and-api), so nothing else has to run. `PORT` and `HOST` change the address.
 
-The UI keeps its reports in **MongoDB** (`MONGODB_URI`), so the whole team shares one history. The CLI keeps its own reports as files in `data/`: a report measured in the terminal is not in the UI, and a report measured in the UI is not in `data/`. Before the server first uses a database, create its indexes once with `npm run db:indexes`.
+The UI keeps its reports in **MongoDB** (`MONGODB_URI`), so the whole team shares one history. The CLI keeps its own reports as files in `data/`: a report measured in the terminal is not in the UI, and a report measured in the UI is not in `data/`. Before the server first uses a database, create its indexes once with `npm run db:indexes`. A database with reports from before the `summaries` collection also needs `npm run db:backfill-summaries` once, or those reports are missing from the list.
 
 - **Header bar.** Measure a page: address, Mobile or Desktop, number of runs, the headline number (median, mean or most common) and whether to save. Measuring opens a live view where each run lands as PSI returns it. The dot on the right says whether `PSI_API_KEY` is set.
 - **Sidebar.** Saved reports, grouped by host, newest first, with a filter. Opening one costs no quota.
@@ -895,7 +896,9 @@ The pass-rate fields are **omitted entirely** when there is no per-run series to
 
 ## Storage
 
-The CLI and the web UI keep separate reports. The CLI writes files, described here. The UI server writes to MongoDB, in the database `PSI-API` (`PSI_MONGO_DB`): `reports` (one document per report, with the list fields beside it), `runs` (one per run) and `categories` (one per report). Each holds the same JSON text the files hold, so a report reads the same from either. The server only inserts and updates: it never deletes. `npm run db:indexes` creates the unique `reportId` indexes; run it on purpose before first use, because the server never creates an index. At start the server checks that all three are there, and stops with a message naming the missing one rather than run without them.
+The CLI and the web UI keep separate reports. The CLI writes files, described here. The UI server writes to MongoDB, in the database `PSI-API` (`PSI_MONGO_DB`): `reports` (one document per report, with the list fields beside it), `runs` (one per run), `categories` (one per report) and `summaries` (one small list entry per report: `reportId`, `url` and the list fields). The first three hold the same JSON text the files hold, so a report reads the same from either. The report list and its search read only `summaries`, never the report text, and a search stops after 2 seconds with a 400 `SEARCH_TOO_SLOW`. The server only inserts and updates: it never deletes. `npm run db:indexes` creates the unique `reportId` indexes; run it on purpose before first use, because the server never creates an index. At start the server checks that all four are there, and stops with a message naming the missing one rather than run without them.
+
+To move a database from before `summaries` to this version, in this order: `npm run db:indexes`, then `npm run db:backfill-summaries` (it copies each report's list fields into `summaries` with upserts, reads no report text, deletes nothing, and is safe to run again), then restart the server.
 
 CLI reports land in `data/<host>/<reportId>/`:
 
@@ -1100,7 +1103,7 @@ The reports the UI has stored in MongoDB, newest first, a page at a time, as `{ 
 | `before` | — | The previous answer's `next`: the page after it. |
 | `q` | — | Only pages whose address contains this, ignoring case. |
 
-`next` is `null` on the last page. The web UI's sidebar loads 50, with **Load more** for the next page, and its filter asks with `q`.
+`next` is `null` on the last page. A search that takes longer than 2 seconds answers 400 with the code `SEARCH_TOO_SLOW`; a longer part of the address narrows it. The web UI's sidebar loads 50, with **Load more** for the next page, and its filter asks with `q`.
 
 ```bash
 curl "http://127.0.0.1:3939/reports?limit=50"

@@ -1139,6 +1139,7 @@ gh run view <run-id> --log-failed            # when a poll reports failure
 # server mode, if you want the HTTP API. It keeps its reports in MongoDB:
 # MONGODB_URI must be set in .env, or the server exits at start.
 npm run db:indexes              # once per database: the server checks these and will not start without them
+npm run db:backfill-summaries   # once, on a database with reports from before the summaries collection
 npm run dev                     # http://127.0.0.1:3939
 curl http://127.0.0.1:3939/health
 ```

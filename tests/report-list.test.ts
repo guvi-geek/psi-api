@@ -11,7 +11,7 @@ import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
 import { saveReport } from '../src/storage.js';
 import { buildServer } from '../src/server.js';
-import { FileStore, matchesList } from '../src/report-store.js';
+import { FileStore, matchesList, SearchTooSlowError } from '../src/report-store.js';
 import { missingIndexes, REQUIRED_INDEXES } from '../src/db/mongo-store.js';
 import { reportsPath } from '../web/src/run.js';
 import { makeReport } from './helpers.js';
@@ -74,6 +74,20 @@ describe('GET /reports, a page at a time', () => {
     expect(paged.next).not.toBeNull();
   });
 
+  it('answers a search that ran too long with a 400 the sidebar can show', async () => {
+    class SlowStore extends FileStore {
+      override async listSummaries(): Promise<never> {
+        throw new SearchTooSlowError(2);
+      }
+    }
+    const slow = buildServer({ store: new SlowStore(dir) });
+    await slow.ready();
+    const response = await slow.inject({ method: 'GET', url: '/reports?q=a' });
+    await slow.close();
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ error: { code: 'SEARCH_TOO_SLOW' } });
+  });
+
   it('refuses a limit out of range', async () => {
     expect((await app.inject({ method: 'GET', url: '/reports?limit=0' })).statusCode).toBe(400);
     expect((await app.inject({ method: 'GET', url: '/reports?limit=500' })).statusCode).toBe(400);
@@ -98,16 +112,19 @@ describe('the MongoDB index check', () => {
     reports: [{ key: { _id: 1 } }, { key: { reportId: 1 }, unique: true }],
     runs: [{ key: { reportId: 1, index: 1 }, unique: true }],
     categories: [{ key: { reportId: 1 }, unique: true }],
+    summaries: [{ key: { reportId: 1 }, unique: true }],
   };
 
   it('passes when every unique index the list and the ids need is there', () => {
     expect(missingIndexes(all)).toEqual([]);
-    expect(REQUIRED_INDEXES).toHaveLength(3);
+    expect(REQUIRED_INDEXES).toHaveLength(4);
   });
 
   it('names each missing or non-unique one', () => {
     expect(missingIndexes({ ...all, runs: [] })).toEqual(['runs {"reportId":1,"index":1} (unique)']);
     expect(missingIndexes({ ...all, reports: [{ key: { reportId: 1 } }] })).toEqual(['reports {"reportId":1} (unique)']);
-    expect(missingIndexes({})).toHaveLength(3);
+    expect(missingIndexes({})).toHaveLength(4);
+    // A database the backfill has not reached yet: the summaries index is named.
+    expect(missingIndexes({ ...all, summaries: [] })).toEqual(['summaries {"reportId":1} (unique)']);
   });
 });

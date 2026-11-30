@@ -35,6 +35,14 @@ export interface ReportSummary {
   targetsTotal: number;
 }
 
+/** A list search that ran past its time limit. The server answers it with a 400. */
+export class SearchTooSlowError extends Error {
+  constructor(seconds: number) {
+    super(`The search took longer than ${seconds} seconds. Try a longer part of the address.`);
+    this.name = 'SEARCH_TOO_SLOW';
+  }
+}
+
 /** One page of the report list. With none of these, every report. */
 export interface ListOptions {
   /** At most this many. */

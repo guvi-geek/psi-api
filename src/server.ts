@@ -25,7 +25,7 @@ import { diagnose } from './diagnose.js';
 import { imagesOf } from './images.js';
 import { InsufficientRunsError, MAX_RUNS, runReport } from './runner.js';
 import { UrlValidationError } from './psiClient.js';
-import type { ReportStore } from './report-store.js';
+import { SearchTooSlowError, type ReportStore } from './report-store.js';
 import { closeMongo, connectMongo } from './db/mongo.js';
 import { checkIndexes, MongoStore } from './db/mongo-store.js';
 import { diffReanalyzed, reanalyze, type ReanalyzeDelta } from './reanalyze.js';
@@ -155,7 +155,7 @@ function toErrorPayload(error: unknown): { code: string; message: string } {
 }
 
 function statusForError(error: unknown): number {
-  if (error instanceof UrlValidationError || error instanceof z.ZodError) return 400;
+  if (error instanceof UrlValidationError || error instanceof z.ZodError || error instanceof SearchTooSlowError) return 400;
   if (error instanceof InsufficientRunsError) return 502;
   return 500;
 }

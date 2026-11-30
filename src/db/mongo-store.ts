@@ -11,10 +11,13 @@
  */
 import type { AggregatedReport, NormalizedReport } from '../types.js';
 import type { ReportCategories } from '../categories.js';
-import { hostKey, summarize, type ListOptions, type ReportStore, type ReportSummary } from '../report-store.js';
+import { hostKey, SearchTooSlowError, summarize, type ListOptions, type ReportStore, type ReportSummary } from '../report-store.js';
 import { find, findOne, getDBName, indexesOf, update } from './mongo.js';
 
-export const COLLECTIONS = { reports: 'reports', runs: 'runs', categories: 'categories' } as const;
+export const COLLECTIONS = { reports: 'reports', runs: 'runs', categories: 'categories', summaries: 'summaries' } as const;
+
+/** A search may run this long; past it, the sidebar is told to narrow it (#3). */
+export const SEARCH_MAX_MS = 2000;
 
 /**
  * The unique indexes the UI's queries rely on. `npm run db:indexes` creates
@@ -24,6 +27,7 @@ export const REQUIRED_INDEXES: Array<{ collection: string; keys: Record<string, 
   { collection: COLLECTIONS.reports, keys: { reportId: 1 } },
   { collection: COLLECTIONS.runs, keys: { reportId: 1, index: 1 } },
   { collection: COLLECTIONS.categories, keys: { reportId: 1 } },
+  { collection: COLLECTIONS.summaries, keys: { reportId: 1 } },
 ];
 
 /** Which required indexes a database lacks, given each collection's index list. */
@@ -55,6 +59,16 @@ interface ReportDoc {
   report: string;
   savedAt: string;
   updatedAt?: string;
+}
+
+/**
+ * One report as the list shows it, kept apart from the large report text so a
+ * list page or a search reads only small documents.
+ */
+export interface SummaryDoc {
+  reportId: string;
+  url: string;
+  summary: ReportSummary;
 }
 
 interface RunDoc {
@@ -94,6 +108,24 @@ function reportFields(report: AggregatedReport) {
   };
 }
 
+/** MongoDB's answer when maxTimeMS ran out (error 50, MaxTimeMSExpired). */
+function isTimeLimit(error: unknown): boolean {
+  const { code, codeName } = (error ?? {}) as { code?: unknown; codeName?: unknown };
+  return code === 50 || codeName === 'MaxTimeMSExpired';
+}
+
+/** A report's list entry, upserted (never deleted) beside the report itself. */
+export async function saveSummary(db: string, report: AggregatedReport): Promise<void> {
+  const host = hostKey(report.url);
+  await update<SummaryDoc>(
+    db,
+    COLLECTIONS.summaries,
+    { reportId: report.reportId },
+    { reportId: report.reportId, url: report.url, summary: summarize(report, host) },
+    { upsert: true },
+  );
+}
+
 export class MongoStore implements ReportStore {
   async saveReport(report: AggregatedReport, runs: NormalizedReport[]) {
     assertReportId(report.reportId);
@@ -115,6 +147,8 @@ export class MongoStore implements ReportStore {
       { reportId: report.reportId, ...reportFields(report), savedAt: new Date().toISOString() },
       { upsert: true },
     );
+    // Last: the list reads summaries, so a report shows up only once everything it needs is stored.
+    await saveSummary(db, report);
     return { reportId: report.reportId, location: `mongodb ${db}.${COLLECTIONS.reports}` };
   }
 
@@ -127,6 +161,7 @@ export class MongoStore implements ReportStore {
       { ...reportFields(report), updatedAt: new Date().toISOString() },
     );
     if (result.matchedCount === 0) throw new Error(`no stored report "${report.reportId}"`);
+    await saveSummary(getDBName(), report);
   }
 
   async saveCategories(report: Pick<AggregatedReport, 'reportId' | 'url'>, categories: ReportCategories) {
@@ -162,14 +197,22 @@ export class MongoStore implements ReportStore {
   async listSummaries(options: ListOptions = {}): Promise<ReportSummary[]> {
     // Report ids are timestamp-prefixed, so a reverse sort is newest first, as the file store lists them.
     // The sort walks the unique reportId index, so a page reads only that page.
+    // It reads the small summaries collection, never the report text: a search that has to scan
+    // reads only small documents, and is stopped after SEARCH_MAX_MS.
     const filter: Record<string, unknown> = {};
     if (options.before !== undefined) filter.reportId = { $lt: options.before };
     if (options.q) filter.url = { $regex: escapeRegex(options.q), $options: 'i' };
-    const docs = await find<ReportDoc>(getDBName(), COLLECTIONS.reports, filter, {
-      projection: { summary: 1 },
-      sort: { reportId: -1 },
-      ...(options.limit !== undefined ? { limit: options.limit } : {}),
-    });
-    return docs.map((doc) => doc.summary);
+    try {
+      const docs = await find<SummaryDoc>(getDBName(), COLLECTIONS.summaries, filter, {
+        projection: { summary: 1 },
+        sort: { reportId: -1 },
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.q ? { maxTimeMS: SEARCH_MAX_MS } : {}),
+      });
+      return docs.map((doc) => doc.summary);
+    } catch (error) {
+      if (isTimeLimit(error)) throw new SearchTooSlowError(SEARCH_MAX_MS / 1000);
+      throw error;
+    }
   }
 }

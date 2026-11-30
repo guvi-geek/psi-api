@@ -28,7 +28,9 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
   // The first page: again after each finished run (version) and for each search.
   useEffect(() => {
     let live = true;
-    api<Page>(reportsPath({ q: search }))
+    // A newer search cancels this request, so old searches do not pile up on the server.
+    const request = new AbortController();
+    api<Page>(reportsPath({ q: search }), { signal: request.signal })
       .then((page) => {
         if (!live) return;
         setList({ reports: page.reports, next: page.next });
@@ -37,6 +39,7 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
       .catch((caught: ApiError) => live && setError(caught));
     return () => {
       live = false;
+      request.abort();
     };
   }, [search, version]);
 

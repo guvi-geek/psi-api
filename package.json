@@ -16,6 +16,7 @@
     "test.watch": "vitest",
     "typecheck": "tsc -p tsconfig.test.json",
     "db:indexes": "tsx scripts/db-indexes.ts",
+    "db:backfill-summaries": "tsx scripts/db-backfill-summaries.ts",
     "web:dev": "next dev web -p 5190 --webpack",
     "web:build": "next build web --webpack",
     "web:typecheck": "tsc -p web/tsconfig.json",
