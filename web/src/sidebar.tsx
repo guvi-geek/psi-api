@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { href } from './router';
 import { formatWhen, groupReports, measuredAt, pathOf, reportsPath, scoreBand, type ReportRow } from './run';
@@ -18,6 +18,9 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
   const [list, setList] = useState<{ reports: ReportRow[]; next: string | null } | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  // Counts first-page loads. A Load more answer from before the latest one belongs to a list
+  // that is gone (a new search, or the list reloaded after a run), so it is dropped (#12).
+  const generation = useRef(0);
 
   // Wait for a pause in typing before asking the server.
   useEffect(() => {
@@ -28,6 +31,7 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
   // The first page: again after each finished run (version) and for each search.
   useEffect(() => {
     let live = true;
+    generation.current += 1;
     // A newer search cancels this request, so old searches do not pile up on the server.
     const request = new AbortController();
     api<Page>(reportsPath({ q: search }), { signal: request.signal })
@@ -35,8 +39,13 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
         if (!live) return;
         setList({ reports: page.reports, next: page.next });
         setError(null);
+        setLoadingMore(false);
       })
-      .catch((caught: ApiError) => live && setError(caught));
+      .catch((caught: ApiError) => {
+        if (!live) return;
+        setError(caught);
+        setLoadingMore(false);
+      });
     return () => {
       live = false;
       request.abort();
@@ -45,14 +54,17 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
 
   async function loadMore() {
     if (!list?.next) return;
+    const asked = generation.current;
     setLoadingMore(true);
     try {
       const page = await api<Page>(reportsPath({ q: search, before: list.next }));
+      if (generation.current !== asked) return;
       setList((current) => ({ reports: [...(current?.reports ?? []), ...page.reports], next: page.next }));
     } catch (caught) {
+      if (generation.current !== asked) return;
       setError(caught instanceof ApiError ? caught : new ApiError(0, 'ERROR', String(caught)));
     } finally {
-      setLoadingMore(false);
+      if (generation.current === asked) setLoadingMore(false);
     }
   }
 
@@ -77,7 +89,7 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
           className="input sidebar-filter"
           type="search"
           placeholder="Filter by page"
-          aria-label="Filter reports by page"
+          aria-label="Filter reports by page address or report id"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
