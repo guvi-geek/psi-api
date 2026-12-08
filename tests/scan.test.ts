@@ -15,7 +15,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { atomicUpsert, closeMongo, connectMongo, update } from '../src/db/mongo.js';
 import { FileStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
-import { DailyScan, LEASE_MS, type MeasureResult } from '../src/scan/daily-scan.js';
+import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import type { IssueClient } from '../src/scan/github.js';
 import { istDate, type ItemMetrics } from '../src/scan/rules.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
@@ -152,6 +152,47 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await store.saveSettings({ enabled: false }, 'test', clock);
   });
 
+  it('starts no scan while no page is on, so the day stays free', async () => {
+    await onlyPage('none');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+    const scan = scanWith(null, `none-${tag}`);
+    await scan.tick();
+    expect(await store.run(istDate(clock))).toBeNull();
+    expect(await scan.runNow('test')).toMatchObject({ started: false, items: 0, reason: 'NO_PAGES' });
+    expect(logs.filter((line) => line.includes('no page is on'))).toHaveLength(1);
+
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const response = await app.inject({ method: 'POST', url: '/scan/run', headers: { 'content-type': 'application/json' }, payload: {} });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe('NO_ACTIVE_PAGES');
+    await app.close();
+    await store.saveSettings({ enabled: false }, 'test', clock);
+  });
+
+  it('lets a day whose scan had no items start again, once, by Run now or the scheduler', async () => {
+    const url = await onlyPage('empty-day');
+    const scanId = istDate(clock);
+    // The scan an older version created while no page was on: done, with no items.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    const scan = scanWith(null, `empty-${tag}`);
+    expect(await scan.runNow('seo@guvi.in')).toMatchObject({ started: true, scanId, items: 1 });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', trigger: 'manual', startedBy: 'seo@guvi.in', total: 1 });
+    expect((await store.items(scanId)).map((item) => item.url)).toEqual([url]);
+    // It now has items: a second Run now is refused as usual.
+    expect(await scan.runNow('test')).toMatchObject({ started: false });
+
+    // The scheduler restarts an empty day too, once a page is on.
+    clock = new Date(clock.getTime() + 2 * 24 * 60 * 60 * 1000);
+    const nextDay = istDate(clock);
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: nextDay }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+    await scan.tick();
+    expect(await store.run(nextDay)).toMatchObject({ status: 'running', trigger: 'schedule', total: 1 });
+    await store.saveSettings({ enabled: false }, 'test', clock);
+  });
+
   it('returns an expired lease to the queue, and fails the item after 2 tries', async () => {
     await onlyPage('lease');
     const scan = scanWith(null, `lease-${tag}`);
@@ -193,6 +234,49 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1 });
     await scan.tick();
     expect(await store.items(scanId)).toHaveLength(1);
+  });
+
+  it('retries only the items a finished day left without a result, once it has finished', async () => {
+    const kept = await onlyPage('retry-kept');
+    const failing = `https://www.guvi.in/scan-test-${tag}-retry-failing`;
+    await store.addPage(failing, 'B', 'test', clock);
+    const scan = scanWith(null, `retry-${tag}`);
+    expect((await scan.retryToday('test')).refused).toBe('NO_SCAN_TODAY');
+    const { scanId } = await scan.runNow('test');
+    expect((await scan.retryToday('test')).refused).toBe('SCAN_RUNNING');
+
+    // One page gets its result; the other fails both tries.
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      if (item.url === kept) await scan.record(item, { reportId: `kept-${scanId}`, metrics: metrics(90) });
+      else await store.failItem(item, scan.owner, 'PSI timed out', MAX_TRIES, clock);
+    }
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 1 });
+    expect(await store.retryable(scanId, clock)).toBe(1);
+
+    // Retry: only the failed item goes back, with fresh tries; the kept result stays as it was.
+    expect(await scan.retryToday('test')).toEqual({ scanId, items: 1 });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running' });
+    const items = await store.items(scanId);
+    expect(items.find((item) => item.url === failing)).toMatchObject({ status: 'queued', tries: 0, error: null });
+    expect(items.find((item) => item.url === kept)).toMatchObject({ status: 'done', reportId: `kept-${scanId}` });
+    expect((await scan.retryToday('test')).refused).toBe('SCAN_RUNNING');
+
+    // The worker measures it; then every item has its result and there is nothing left to retry.
+    await scan.drain();
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 2, failed: 0 });
+    expect((await scan.retryToday('test')).refused).toBe('NOTHING_TO_RETRY');
+    expect(await store.run(scanId)).toMatchObject({ status: 'done' });
+
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const retry = await app.inject({ method: 'POST', url: '/scan/retry', headers: { 'content-type': 'application/json' }, payload: {} });
+    expect(retry.statusCode).toBe(409);
+    expect(retry.json().error.code).toBe('NOTHING_TO_RETRY');
+    expect((await app.inject({ method: 'GET', url: '/scan' })).json().retryable).toBe(0);
+    await app.close();
   });
 
   it('measures an item with one runReport, saves its report, and finishes the scan', async () => {

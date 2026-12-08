@@ -80,6 +80,8 @@ export class DailyScan {
   readonly owner: string;
   private readonly now: () => Date;
   private working: Promise<void> | null = null;
+  /** The day the "no page is on" warning was last logged, so a tick a minute does not repeat it. */
+  private noPagesLogged: string | null = null;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(private readonly options: DailyScanOptions) {
@@ -123,7 +125,9 @@ export class DailyScan {
     const now = this.now();
     const settings = await this.options.store.settings();
     const today = await this.options.store.run(istDate(now));
-    if (settings.enabled && istTime(now) >= settings.timeIst && !today) {
+    // A day whose scan had no items is not scanned yet: it starts again once a page is on.
+    const free = !today || (today.total === 0 && today.status !== 'running');
+    if (settings.enabled && istTime(now) >= settings.timeIst && free) {
       await this.createScan('schedule', 'scheduler');
     } else if (today?.status === 'running') {
       await this.repairScan(today, now);
@@ -134,10 +138,28 @@ export class DailyScan {
   }
 
   /** "Run now": today's scan, unless one already ran today. */
-  async runNow(by: string): Promise<{ started: boolean; scanId: string; items: number }> {
+  async runNow(by: string): Promise<{ started: boolean; scanId: string; items: number; reason?: 'NO_PAGES' }> {
     const result = await this.createScan('manual', by);
     if (result.started) this.wake();
     return result;
+  }
+
+  /**
+   * "Retry": today's failed or unfinished items go back in today's scan, with fresh tries.
+   * Pages that already have today's result are not measured again, so each page still has
+   * one result a day. Refused while the scan is running, or when nothing needs a retry.
+   */
+  async retryToday(by: string): Promise<{ scanId: string; items: number; refused?: 'NO_SCAN_TODAY' | 'SCAN_RUNNING' | 'NOTHING_TO_RETRY' }> {
+    const now = this.now();
+    const scanId = istDate(now);
+    const run = await this.options.store.run(scanId);
+    if (!run) return { scanId, items: 0, refused: 'NO_SCAN_TODAY' };
+    if (run.status === 'running') return { scanId, items: 0, refused: 'SCAN_RUNNING' };
+    const items = await this.options.store.retryItems(scanId, now);
+    if (items === 0) return { scanId, items, refused: 'NOTHING_TO_RETRY' };
+    this.options.log.info(`daily scan ${scanId}: ${by} put ${items} failed or unfinished item(s) back in the queue`);
+    this.wake();
+    return { scanId, items };
   }
 
   /** The day's items: one per active page and strategy, mobile first. */
@@ -167,10 +189,18 @@ export class DailyScan {
     this.options.log.warn(`daily scan ${run.scanId}: ${missing.length} item(s) were missing after the scan started; added them`);
   }
 
-  private async createScan(trigger: ScanRun['trigger'], by: string) {
+  private async createScan(trigger: ScanRun['trigger'], by: string): Promise<{ started: boolean; scanId: string; items: number; reason?: 'NO_PAGES' }> {
     const now = this.now();
     const scanId = istDate(now);
     const items = await this.plannedItems(scanId, now);
+    // No page is on: starting would use up the day on an empty scan. The scheduler tries again next tick.
+    if (items.length === 0) {
+      if (this.noPagesLogged !== scanId) {
+        this.noPagesLogged = scanId;
+        this.options.log.warn(`daily scan ${scanId}: not started (${trigger}), because no page is on`);
+      }
+      return { started: false, scanId, items: 0, reason: 'NO_PAGES' };
+    }
     const started = await this.options.store.createScan(scanId, items, trigger, by, now);
     if (started) this.options.log.info(`daily scan ${scanId} started (${trigger}): ${items.length} items`);
     return { started, scanId, items: items.length };

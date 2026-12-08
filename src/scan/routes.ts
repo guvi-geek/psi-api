@@ -81,6 +81,8 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     const today = istDate(now());
     const [settings, lastRun, pages, openIssues] = await Promise.all([store.settings(), store.latestRun(today), store.pages(), store.openIssues()]);
     const items = lastRun ? (await store.items(lastRun.scanId)).filter((item) => item.kind === 'scan') : [];
+    // What Retry would put back: only for today's scan, and only once it is not running.
+    const retryable = lastRun && lastRun.scanId === today && lastRun.status !== 'running' ? await store.retryable(lastRun.scanId, now()) : 0;
     const issueOf = new Map(openIssues.map((issue) => [`${issue.url} ${issue.strategy}`, { issueNumber: issue.issueNumber, issueUrl: issue.issueUrl }]));
     const itemOf = new Map(items.map((item) => [`${item.url} ${item.strategy}`, item]));
     // Every active page, any page that was in the last scan, and any page with an open issue: a page
@@ -103,6 +105,7 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
       settings: { enabled: settings.enabled, timeIst: settings.timeIst, strategies: settings.strategies, runs: settings.runs, updatedAt: settings.updatedAt, updatedBy: settings.updatedBy },
       issues: { on: scan.issuesOn, repo: scan.issuesRepo },
       lastRun,
+      retryable,
       results,
     };
   });
@@ -121,10 +124,27 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     if (!scan) return off(reply);
     if (!jsonOnly(req, reply)) return reply;
     const result = await scan.runNow(changedBy(req));
+    if (result.reason === 'NO_PAGES') {
+      return reply.status(409).send({ error: { code: 'NO_ACTIVE_PAGES', message: 'No page is on, so there is nothing to scan. Turn a page on in Pages, then Run now.' } });
+    }
     if (!result.started) {
       return reply.status(409).send({ error: { code: 'SCAN_EXISTS', message: `Today's scan (${result.scanId}) already ran. Run now starts a scan only once a day.` } });
     }
     return reply.status(202).send(result);
+  });
+
+  // Retry: today's failed or unfinished items, back in today's scan. Pages already measured today are not run again.
+  app.post('/scan/retry', async (req, reply) => {
+    if (!scan) return off(reply);
+    if (!jsonOnly(req, reply)) return reply;
+    const result = await scan.retryToday(changedBy(req));
+    const messages = {
+      NO_SCAN_TODAY: `Today (${result.scanId}) has no scan yet. Use Run now.`,
+      SCAN_RUNNING: `Today's scan (${result.scanId}) is still running. Retry once it has finished.`,
+      NOTHING_TO_RETRY: `Every item of today's scan (${result.scanId}) has its result. Nothing to retry.`,
+    } as const;
+    if (result.refused) return reply.status(409).send({ error: { code: result.refused, message: messages[result.refused] } });
+    return reply.status(202).send({ scanId: result.scanId, items: result.items });
   });
 
   app.get('/scan/pages', async (_req, reply) => {

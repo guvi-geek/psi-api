@@ -1207,7 +1207,7 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 
 **How a day runs**
 
-- A tick once a minute: when the switch is on, the time in India is past the scan time (default 07:00 IST) and today has no scan, it starts one. The scan's id is the IST date, created with an upsert on a unique index, so a restart or a second server never starts a second scan that day. **Run now** starts today's scan, but only if none ran today.
+- A tick once a minute: when the switch is on, the time in India is past the scan time (default 07:00 IST) and today has no scan, it starts one. The scan's id is the IST date, created with an upsert on a unique index, so a restart or a second server never starts a second scan that day. **Run now** starts today's scan, but only if none ran today. A scan never starts while no page is on (the scheduler tries again each minute, and Run now answers `NO_ACTIVE_PAGES`), and a day whose scan had no items can start again. Once today's scan has finished or stopped, **Retry** puts back only its items without a result (failed, or never run), with fresh tries, in the same scan: a page already measured today is not run again, so each page keeps one result a day. With every item done, the view shows no button.
 - Each active page and strategy is one item in a queue. One worker per server takes one item at a time with a 10-minute lease; an expired lease goes back to the queue, and an item gets at most 2 tries. Each item is one 10-run measurement (median), saved like a UI report, so it opens in the UI and shows in the report list. One item takes 1–3 minutes; 19 pages on both strategies is 380 PSI calls a day. A page that returns 404 or cannot be reached is measured once and its item fails with that reason, so an error page never enters a baseline or opens an issue.
 
 **Drops and issues**
@@ -1246,7 +1246,8 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 | --- | --- |
 | `GET /scan` | Settings, whether the issue flow is on, the last scan, and one row per page with its mobile and desktop results and open issue. |
 | `PUT /scan/settings` | `{ "enabled"?, "timeIst"?: "HH:MM", "strategies"?: ["mobile","desktop"] }`. |
-| `POST /scan/run` | Run now: 202, or 409 `SCAN_EXISTS` when today's scan already ran. |
+| `POST /scan/run` | Run now: 202, or 409 `SCAN_EXISTS` when today's scan already ran, or `NO_ACTIVE_PAGES` when no page is on. |
+| `POST /scan/retry` | Retry today's failed or unfinished items: 202 `{ scanId, items }`, or 409 `NO_SCAN_TODAY`, `SCAN_RUNNING` or `NOTHING_TO_RETRY`. `GET /scan` gives the count as `retryable`. |
 | `GET /scan/pages` | Every page, on or off, and `groupBChangedAt`. |
 | `POST /scan/pages` | `{ "url", "group": "A" \| "B" }`: 201, 409 when listed, 400 for an address PSI cannot measure. |
 | `PATCH /scan/pages/:id` | `{ "group"?, "active"? }`: 404 for an unknown page. |

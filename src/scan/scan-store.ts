@@ -200,7 +200,17 @@ export class ScanStore {
       done: 0,
       failed: 0,
     });
-    if (created.upsertedCount !== 1) return false;
+    if (created.upsertedCount !== 1) {
+      // A day whose scan had no items (no page was on) has not been scanned: it may start again.
+      // The match on total 0 is one conditional write, so only one caller restarts it.
+      const restarted = await update<ScanRun>(
+        this.db,
+        SCAN_COLLECTIONS.runs,
+        { scanId, total: 0, status: { $in: ['done', 'stopped'] } },
+        { status: 'running', trigger, startedBy: by, startedAt: now, finishedAt: null, total: items.length, done: 0, failed: 0 },
+      );
+      if (restarted.matchedCount !== 1) return false;
+    }
     // An earlier day that never finished (the server was down) stops here: its leftover items are skipped.
     await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId: { $lt: scanId }, status: 'queued' }, { status: 'skipped' }, { multi: true });
     await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $lt: scanId }, status: 'running' }, { status: 'stopped', finishedAt: now }, { multi: true });
@@ -271,6 +281,41 @@ export class ScanStore {
   async claimRepair(scanId: string, now: Date): Promise<boolean> {
     const result = await update<ScanRun & { repairedAt: Date }>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running', repairedAt: { $exists: false } }, { repairedAt: now });
     return result.matchedCount === 1;
+  }
+
+/**
+   * The items of a finished or stopped scan that never got a result: failed, skipped when the
+   * scan was stopped, or left running by a process that died. A retry puts them back.
+   */
+  private retryFilter(scanId: string, now: Date) {
+    return {
+      scanId,
+      $or: [{ status: { $in: ['failed', 'skipped'] } }, { status: 'running', leaseUntil: { $lt: now } }],
+    };
+  }
+
+  /** How many of a scan's items a retry would put back in the queue. */
+  retryable(scanId: string, now: Date): Promise<number> {
+    return count<ScanItem>(this.db, SCAN_COLLECTIONS.items, this.retryFilter(scanId, now) as Partial<ScanItem>);
+  }
+
+  /**
+   * Puts those items back in the queue with fresh tries, inside the same scan, and reopens the
+   * scan. Returns how many went back. Only a scan that is not running can be retried.
+   */
+  async retryItems(scanId: string, now: Date): Promise<number> {
+    const reopened = await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: { $in: ['done', 'stopped'] } }, { status: 'running', finishedAt: null });
+    if (reopened.matchedCount === 0) return 0;
+    const result = await update<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      this.retryFilter(scanId, now) as Partial<ScanItem>,
+      { status: 'queued', tries: 0, error: null, leaseOwner: null, leaseUntil: null, finishedAt: null },
+      { multi: true },
+    );
+    // Nothing to retry after all: the scan was complete, so it is done again.
+    if (result.modifiedCount === 0) await this.finishRunIfDone(scanId, now);
+    return result.modifiedCount;
   }
 
   /** Adds a running scan's missing daily items, and sets its total to the full count. */
