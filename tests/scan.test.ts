@@ -291,7 +291,9 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const scan = new DailyScan({ store: flaky, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
     scan.wake = () => undefined;
     clock = new Date(clock.getTime() + 11 * 60 * 1000);
-    await expect(scan.tick()).rejects.toThrow('connection reset');
+    // The failure is logged, and the rest of the tick still runs (third review #4).
+    await scan.tick();
+    expect(logs.some((line) => line.includes('repair failed: connection reset'))).toBe(true);
     expect(await store.items(scanId)).toHaveLength(0);
     // The claim was given back: the next tick repairs the scan.
     await scan.tick();
@@ -515,6 +517,44 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.openIssue(url, 'mobile')).toBeNull();
   });
 
+  it('still queues the second run once when queuing it loses the connection the first time (third review #1)', async () => {
+    await onlyPage('confirm-retry');
+    let failures = 1;
+    class DropsOnce extends ScanStore {
+      override async addItem(item: Parameters<ScanStore['addItem']>[0]) {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error('connection reset');
+        }
+        return super.addItem(item);
+      }
+    }
+    const own = new DropsOnce(`test-${tag}-confirm-retry`);
+    await own.saveSettings({ strategies: ['mobile'] }, 'test', clock);
+    const scan = new DailyScan({ store: own, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
+    scan.wake = () => undefined;
+    for (const [offset, score] of [[0, 90], [1, 90], [1, 90], [1, 60]] as const) {
+      clock = new Date(clock.getTime() + offset * DAY);
+      const { scanId } = await scan.runNow('test');
+      const item = (await own.claim(scanId, scan.owner, clock, LEASE_MS))!;
+      await scan.record(item, { reportId: `scan-${scanId}`, metrics: metrics(score) });
+      if (score === 60) expect((await own.items(scanId)).filter((entry) => entry.kind === 'confirm')).toHaveLength(1);
+    }
+  });
+
+  it('records a second run for a stopped scan as skipped, not queued where no worker reads (third review #3)', async () => {
+    const url = await onlyPage('stopped-confirm');
+    const scanId = istDate(clock);
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'stopped', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 1, done: 0, failed: 0 });
+    await store.addItem({
+      scanId, url, group: 'A', strategy: 'mobile', kind: 'confirm', order: 100_000, status: 'queued',
+      tries: 0, leaseOwner: null, leaseUntil: null, reportId: null, error: null, createdAt: clock, startedAt: null, finishedAt: null,
+      baseline: null, delta: null, drop: false,
+    });
+    expect(await store.items(scanId)).toMatchObject([{ kind: 'confirm', status: 'skipped' }]);
+    expect(await store.run(scanId)).toMatchObject({ status: 'stopped' });
+  });
+
   it('opens no issue when the second run does not show the drop', async () => {
     await onlyPage('noise');
     const issues = new FakeIssues();
@@ -580,6 +620,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(settings.json()).toMatchObject({ timeIst: '06:30', strategies: ['mobile'], updatedBy: 'seo@guvi.in' });
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { timeIst: '25:00' } })).statusCode).toBe(400);
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { strategies: [] } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { strategies: ['mobile', 'mobile'] } })).statusCode).toBe(400);
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: {} })).statusCode).toBe(400);
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', payload: 'enabled=true', headers: { 'content-type': 'text/plain' } })).statusCode).toBe(415);
 

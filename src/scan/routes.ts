@@ -17,7 +17,12 @@ const settingsBody = z
       .string()
       .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'timeIst must be HH:MM, 24-hour, India time')
       .optional(),
-    strategies: z.array(z.enum(['mobile', 'desktop'])).min(1).max(2).optional(),
+    strategies: z
+      .array(z.enum(['mobile', 'desktop']))
+      .min(1)
+      .max(2)
+      .refine((list) => new Set(list).size === list.length, 'each strategy once')
+      .optional(),
   })
   .strict()
   .refine((body) => Object.keys(body).length > 0, 'send enabled, timeIst or strategies');

@@ -135,7 +135,10 @@ export class DailyScan {
     if (scanId) {
       // The scan the worker serves, whatever its day: one created near midnight is repaired too.
       const active = await this.options.store.run(scanId);
-      if (active?.status === 'running') await this.repairScan(active, now);
+      if (active?.status === 'running') {
+        // Caught here, so lease expiry and the wake-up below still run every minute.
+        await this.repairScan(active, now).catch((error) => this.options.log.warn(`daily scan ${scanId}: repair failed: ${messageOf(error)}`));
+      }
       await this.options.store.expireLeases(scanId, now, MAX_TRIES);
     }
     this.wake();
@@ -264,7 +267,14 @@ export class DailyScan {
     } finally {
       clearInterval(renew);
     }
-    await this.record(item, measured);
+    try {
+      await this.record(item, measured);
+    } catch (error) {
+      // Logged, not thrown: one failed write must not stop the worker for the rest of the scan. Before the
+      // result is saved, the item's lease runs out and it is measured again; after, only this item's
+      // follow-up (second run, issue, recovery count) is lost, and the log says which.
+      this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) could not be recorded: ${messageOf(error)}`);
+    }
   }
 
   private lostLease(item: ScanItem, reportId: string): void {
@@ -326,11 +336,14 @@ export class DailyScan {
       await this.trackRecovery(open, item.scanId, isRecovered(open.baseline, metrics), metrics, reportId);
     } else if (drop) {
       // Single runs move a lot: confirm with one more run of the same item today.
-      await store.addItem({
+      const confirm: ScanItem = {
         ...newItem(item.scanId, item.url, item.group, item.strategy, 'confirm', CONFIRM_ORDER + item.order, now),
         baseline: compareWith,
         scanReportId: reportId,
-      });
+      };
+      // One retry on a dropped connection. The driver stamps the record's id on the first try, so a first
+      // try that was written after all makes the retry fail as a duplicate (11000): the run is queued once.
+      await store.addItem(confirm).catch((error) => (isDuplicate(error) ? undefined : store.addItem(confirm)));
     }
   }
 
@@ -401,6 +414,8 @@ export class DailyScan {
     reportId: string,
   ): Promise<void> {
     const { store, issues, log } = this.options;
+    // An older day's result arriving late (scans overlapping at midnight) does not move the count either way.
+    if (open.lastGoodScanId !== null && scanId < open.lastGoodScanId) return;
     if (!recovered) {
       if (open.goodDays !== 0) await store.updateIssue(open, { goodDays: 0 });
       return;
@@ -472,6 +487,10 @@ function historyMetrics(item: ScanItem): ItemMetrics & { reportId: string | null
 
 function delta(item: ScanItem, metrics: ItemMetrics): number | null {
   return item.baseline ? metrics.score - item.baseline.score : null;
+}
+
+function isDuplicate(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 11000;
 }
 
 function messageOf(error: unknown): string {

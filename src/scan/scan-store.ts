@@ -356,6 +356,12 @@ export class ScanStore {
   }
 
   async addItem(item: ScanItem): Promise<void> {
+    // A scan stopped by a newer one has no worker: an item added to it would wait forever. It is
+    // recorded as skipped, so the view says the second run did not run instead of saying nothing.
+    if ((await this.run(item.scanId))?.status === 'stopped') {
+      await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, { ...item, status: 'skipped', error: 'its scan was stopped before it could run' });
+      return;
+    }
     await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, item);
     // A scan another worker just marked done takes the new item; a stopped day (a newer scan started) stays stopped.
     await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId, status: 'done' }, { status: 'running', finishedAt: null });
@@ -375,7 +381,8 @@ export class ScanStore {
       this.db,
       SCAN_COLLECTIONS.items,
       { url, strategy, scanId: { $lt: scanId }, kind: 'scan', status: 'done' },
-      { sort: { finishedAt: -1 }, limit },
+      // Newest scan day first. Finish time can differ from day order when scans overlap at midnight.
+      { sort: { scanId: -1 }, limit },
     );
   }
 
@@ -408,7 +415,9 @@ export class ScanStore {
   }
 
   async addIssue(issue: PerfIssue): Promise<void> {
-    await insert<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, issue);
+    // Keyed on the GitHub issue: a retry after a lost reply finds the first record instead of adding a second.
+    const { url, strategy, issueNumber, ...rest } = issue;
+    await atomicUpsert<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { url, strategy, issueNumber }, rest);
   }
 
   async updateIssue(issue: PerfIssue, fields: Partial<PerfIssue>): Promise<void> {
