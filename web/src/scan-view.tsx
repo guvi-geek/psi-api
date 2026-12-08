@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import { api, ApiError } from './api';
+import { PAGE_SIZE, pageOf } from './requests';
 import { href } from './router';
 import { scoreBand } from './run';
 import { useApi } from './use-api';
@@ -43,7 +44,10 @@ interface ScanState {
     startedBy: string;
     startedAt: string;
     finishedAt: string | null;
+    total: number;
   } | null;
+  /** Items of today's finished or stopped scan that Retry would put back. */
+  retryable: number;
   results: Array<{ url: string; group: 'A' | 'B' | null; mobile: Cell | null; desktop: Cell | null }>;
 }
 
@@ -127,80 +131,202 @@ export function ScanView() {
       ) : (
         <>
           <div className="scan-top">
-            <Settings data={data} onSave={(body) => act(() => api('/scan/settings', { method: 'PUT', body: JSON.stringify(body) }))} />
-            <LastScan data={data} onRun={() => act(() => api('/scan/run', { method: 'POST', body: '{}' }))} />
+            <Settings
+              data={data}
+              activePages={pages.data?.pages.filter((page) => page.active).length}
+              onSave={(body) => act(() => api('/scan/settings', { method: 'PUT', body: JSON.stringify(body) }))}
+            />
+            <LastScan
+              data={data}
+              onRun={() => act(() => api('/scan/run', { method: 'POST', body: '{}' }))}
+              onRetry={() => act(() => api('/scan/retry', { method: 'POST', body: '{}' }))}
+            />
           </div>
           <Results data={data} />
         </>
       )}
       <Pages
         data={pages.data}
-        onAdd={(url, group) => act(() => api('/scan/pages', { method: 'POST', body: JSON.stringify({ url, group }) }))}
+        onAdd={async (url, group) => {
+          // The add form shows its own refusal next to the fields, not in the alert at the top.
+          try {
+            await api('/scan/pages', { method: 'POST', body: JSON.stringify({ url, group }) });
+            return null;
+          } catch (error) {
+            return error instanceof ApiError ? error.message : String(error);
+          } finally {
+            refresh();
+          }
+        }}
         onChange={(id, change) => act(() => api(`/scan/pages/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) }))}
       />
     </section>
   );
 }
 
-function Settings({ data, onSave }: { data: ScanState; onSave: (body: Partial<ScanState['settings']>) => Promise<boolean> }) {
+type SettingsDraft = { enabled: boolean; timeIst: string; strategies: Strategy[] };
+
+const draftOf = (settings: ScanState['settings']): SettingsDraft => ({
+  enabled: settings.enabled,
+  timeIst: settings.timeIst,
+  strategies: (['mobile', 'desktop'] as const).filter((strategy) => settings.strategies.includes(strategy)),
+});
+
+/**
+ * The scan's settings, edited as a draft: every control changes at once on screen, and
+ * nothing reaches the server until Save. Save sends only the fields that changed.
+ */
+function Settings({
+  data,
+  activePages,
+  onSave,
+}: {
+  data: ScanState;
+  activePages: number | undefined;
+  onSave: (body: Partial<SettingsDraft>) => Promise<boolean>;
+}) {
   const { settings } = data;
-  const [timeIst, setTimeIst] = useState(settings.timeIst);
-  useEffect(() => setTimeIst(settings.timeIst), [settings.timeIst]);
+  const saved = draftOf(settings);
+  const savedKey = JSON.stringify(saved);
+  const [draft, setDraft] = useState<SettingsDraft>(saved);
+  const [saving, setSaving] = useState(false);
+  const [justSaved, setJustSaved] = useState(false);
+
+  // A newer saved version (this save, or someone else's) replaces the draft, unless it has unsaved edits.
+  const [base, setBase] = useState(savedKey);
+  if (base !== savedKey) {
+    setBase(savedKey);
+    if (JSON.stringify(draft) === base) setDraft(saved);
+  }
+
+  const changes: Partial<SettingsDraft> = {};
+  if (draft.enabled !== saved.enabled) changes.enabled = draft.enabled;
+  if (draft.timeIst !== saved.timeIst) changes.timeIst = draft.timeIst;
+  if (draft.strategies.join() !== saved.strategies.join()) changes.strategies = draft.strategies;
+  const dirty = Object.keys(changes).length > 0;
+  const validTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.timeIst);
+
   const toggleStrategy = (strategy: Strategy) => {
-    const next = settings.strategies.includes(strategy)
-      ? settings.strategies.filter((entry) => entry !== strategy)
-      : [...settings.strategies, strategy];
-    if (next.length > 0) void onSave({ strategies: next });
+    setJustSaved(false);
+    setDraft((current) => {
+      const has = current.strategies.includes(strategy);
+      // At least one strategy is scanned: to stop scanning, turn the scan off.
+      if (has && current.strategies.length === 1) return current;
+      const next = has ? current.strategies.filter((entry) => entry !== strategy) : [...current.strategies, strategy];
+      return { ...current, strategies: (['mobile', 'desktop'] as const).filter((entry) => next.includes(entry)) };
+    });
   };
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!dirty || !validTime || saving) return;
+    setSaving(true);
+    const ok = await onSave(changes);
+    setSaving(false);
+    setJustSaved(ok);
+  }
+
+  const items = activePages === undefined ? null : activePages * draft.strategies.length;
+
   return (
-    <div className="panel">
+    <form className="panel scan-settings" onSubmit={(event) => void save(event)}>
       <h2 className="panel-title">Settings</h2>
-      <div className="scan-settings">
-        <label className="check">
-          <input type="checkbox" checked={settings.enabled} onChange={(event) => void onSave({ enabled: event.target.checked })} />
-          <span>
-            <strong>{settings.enabled ? 'On' : 'Off'}</strong>: scan every day
-          </span>
-        </label>
-        <form
-          className="scan-time"
-          onSubmit={(event: FormEvent) => {
-            event.preventDefault();
-            if (timeIst !== settings.timeIst) void onSave({ timeIst });
-          }}
-        >
-          <label className="field-label" htmlFor="scan-time">
-            Time (IST)
+
+      <div className="scan-setting">
+        <span className="scan-setting-name" id="scan-enabled-label">
+          Daily scan
+        </span>
+        <div className="scan-setting-controls">
+          <label className="switch" title={draft.enabled ? 'Starts by itself every day at this time.' : 'Off: only Run now starts a scan.'}>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-labelledby="scan-enabled-label"
+              checked={draft.enabled}
+              onChange={(event) => {
+                setJustSaved(false);
+                setDraft((current) => ({ ...current, enabled: event.target.checked }));
+              }}
+            />
+            <span className="switch-track" aria-hidden="true" />
+            <span className="switch-label">{draft.enabled ? 'On' : 'Off'}</span>
           </label>
-          <input id="scan-time" className="input" type="time" value={timeIst} onChange={(event) => setTimeIst(event.target.value)} required />
-          <button className="button" type="submit" disabled={timeIst === settings.timeIst}>
-            Save
-          </button>
-        </form>
-        <div className="scan-strategies" role="group" aria-label="Strategies">
-          {(['mobile', 'desktop'] as const).map((strategy) => (
-            <label key={strategy} className="check" title={settings.strategies.length === 1 && settings.strategies.includes(strategy) ? 'At least one strategy is scanned.' : undefined}>
-              <input
-                type="checkbox"
-                checked={settings.strategies.includes(strategy)}
-                // The last strategy cannot be turned off: turn the scan off instead.
-                disabled={settings.strategies.length === 1 && settings.strategies.includes(strategy)}
-                onChange={() => toggleStrategy(strategy)}
-              />
-              <span>{strategy}</span>
-            </label>
-          ))}
+          <label className="scan-setting-inline" htmlFor="scan-time">
+            at
+          </label>
+          <input
+            id="scan-time"
+            className="input scan-time-input"
+            type="time"
+            title="Start time, India time: the scan starts at the first minute after it."
+            aria-label="Start time (IST)"
+            value={draft.timeIst}
+            aria-invalid={validTime ? undefined : true}
+            onChange={(event) => {
+              setJustSaved(false);
+              setDraft((current) => ({ ...current, timeIst: event.target.value }));
+            }}
+            required
+          />
+          <span className="scan-setting-inline">IST</span>
         </div>
       </div>
-      <p className="note">
-        {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Never changed: the defaults apply.'}{' '}
-        {data.issues.on ? `Confirmed drops open issues in ${data.issues.repo}.` : 'The issue flow is off (no GITHUB_ISSUES_TOKEN): drops show here only.'}
+
+      <div className="scan-setting">
+        <span className="scan-setting-name" id="scan-strategies-label">
+          Strategies
+        </span>
+        <div className="scan-setting-controls">
+          <div className="segmented" role="group" aria-labelledby="scan-strategies-label">
+            {(['mobile', 'desktop'] as const).map((strategy) => {
+              const on = draft.strategies.includes(strategy);
+              const last = on && draft.strategies.length === 1;
+              return (
+                <label key={strategy} className={`segment${on ? ' is-on' : ''}`} title={last ? 'At least one strategy is scanned. To stop scanning, turn the scan off.' : undefined}>
+                  <input type="checkbox" checked={on} disabled={last} onChange={() => toggleStrategy(strategy)} />
+                  {strategy === 'mobile' ? 'Mobile' : 'Desktop'}
+                </label>
+              );
+            })}
+          </div>
+          {items !== null && (
+            <span className="scan-setting-inline" title="Mobile items run first. Each item is 10 PSI runs.">
+              {items} item{items === 1 ? '' : 's'}, {items * settings.runs} PSI calls a day
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="scan-settings-foot">
+        <button className="button button-primary" type="submit" disabled={!dirty || !validTime || saving} aria-busy={saving}>
+          {saving && <span className="spinner spinner-small" aria-hidden="true" />}
+          {saving ? 'Saving' : 'Save'}
+        </button>
+        {dirty && !saving && (
+          <button
+            className="button button-quiet"
+            type="button"
+            onClick={() => {
+              setDraft(saved);
+              setJustSaved(false);
+            }}
+          >
+            Discard
+          </button>
+        )}
+        <span className="scan-setting-inline" role="status">
+          {saving ? '' : dirty ? 'Unsaved changes' : justSaved ? 'Saved' : ''}
+        </span>
+      </div>
+      <p className="note scan-settings-meta">
+        {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Defaults, never changed.'}{' '}
+        {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : 'Issue flow off (no GITHUB_ISSUES_TOKEN).'}
       </p>
-    </div>
+    </form>
   );
 }
 
-function LastScan({ data, onRun }: { data: ScanState; onRun: () => Promise<boolean> }) {
+function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () => Promise<boolean>; onRetry: () => Promise<boolean> }) {
   const run = data.lastRun;
   const cells = data.results.flatMap((row) => [row.mobile, row.desktop]).filter((cell): cell is Cell => cell !== null && cell.status !== null);
   const count = (status: Cell['status']) => cells.filter((cell) => cell.status === status).length;
@@ -222,7 +348,18 @@ function LastScan({ data, onRun }: { data: ScanState; onRun: () => Promise<boole
           </div>
           <div>
             <dt>Finished</dt>
-            <dd>{run.status === 'running' ? 'Running' : run.status === 'stopped' ? 'Stopped (a newer scan started)' : when(run.finishedAt)}</dd>
+            <dd>
+              {run.status === 'running' ? (
+                <>
+                  <span className="spinner spinner-small" aria-hidden="true" />
+                  Running
+                </>
+              ) : run.status === 'stopped' ? (
+                'Stopped (a newer scan started)'
+              ) : (
+                when(run.finishedAt)
+              )}
+            </dd>
           </div>
           <div>
             <dt>Items</dt>
@@ -234,37 +371,184 @@ function LastScan({ data, onRun }: { data: ScanState; onRun: () => Promise<boole
       ) : (
         <p className="muted">No scan yet.</p>
       )}
-      <button className="button button-primary" type="button" disabled={ranToday} onClick={() => void onRun()} title={ranToday ? 'Today’s scan already ran.' : undefined}>
-        Run now
-      </button>
+      <ScanAction run={run} ranToday={ranToday} retryable={data.retryable} done={count('done')} onRun={onRun} onRetry={onRetry} />
     </div>
   );
 }
 
+/**
+ * The one action that fits today's scan: Run now before it starts; nothing while it runs or
+ * once every item has its result; Retry for the items a finished or stopped scan left without one.
+ */
+function ScanAction({
+  run,
+  ranToday,
+  retryable,
+  done,
+  onRun,
+  onRetry,
+}: {
+  run: ScanState['lastRun'];
+  ranToday: boolean;
+  retryable: number;
+  done: number;
+  onRun: () => Promise<boolean>;
+  onRetry: () => Promise<boolean>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const press = (action: () => Promise<boolean>) => {
+    setBusy(true);
+    void action().finally(() => setBusy(false));
+  };
+  // A day whose scan had no items (no page was on) is not scanned yet: it can start again.
+  if (!ranToday || (run?.total === 0 && run.status !== 'running')) {
+    return (
+      <button className="button button-primary" type="button" disabled={busy} aria-busy={busy} onClick={() => press(onRun)}>
+        {busy ? 'Starting' : 'Run now'}
+      </button>
+    );
+  }
+  if (run?.status === 'running') return <p className="note">Today's scan is running. Results fill in as each page finishes.</p>;
+  if (retryable > 0) {
+    const label = run?.status === 'stopped' ? 'Retry unfinished' : 'Retry failed';
+    return (
+      <div className="scan-action">
+        <button className="button button-primary" type="button" disabled={busy} aria-busy={busy} onClick={() => press(onRetry)}>
+          {busy ? 'Queuing' : `${label} (${retryable})`}
+        </button>
+        <p className="note">Measures only the {retryable} item{retryable === 1 ? '' : 's'} without a result today. Pages already measured today are not run again.</p>
+      </div>
+    );
+  }
+  return <p className="note text-good">Today's scan finished: {done} done. The next scan runs tomorrow.</p>;
+}
+
+/**
+ * One page of rows, 20 at a time as in the Requests tab. A page number left over
+ * from a longer list lands on the last real page. After Previous or Next, the page
+ * scrolls by however much the pager moved, so the buttons stay under the pointer.
+ */
+function usePaged<T>(rows: T[]) {
+  const [page, setPage] = useState(1);
+  const pagerRef = useRef<HTMLElement>(null);
+  const pagerTop = useRef<number | null>(null);
+  useEffect(() => {
+    const before = pagerTop.current;
+    pagerTop.current = null;
+    if (before === null || !pagerRef.current) return;
+    const moved = pagerRef.current.getBoundingClientRect().top - before;
+    if (moved !== 0) window.scrollBy(0, moved);
+  }, [page]);
+  const shown = pageOf(rows.length, page, PAGE_SIZE);
+  const goTo = (next: number) => {
+    pagerTop.current = pagerRef.current?.getBoundingClientRect().top ?? null;
+    setPage(next);
+  };
+  return { rows: rows.slice(shown.start, shown.end), shown, goTo, pagerRef, total: rows.length };
+}
+
+function Pager({ label, noun, paged }: { label: string; noun: [string, string]; paged: ReturnType<typeof usePaged<unknown>> }) {
+  const { shown, goTo, pagerRef, total } = paged;
+  if (total === 0) return null;
+  return (
+    <nav className="pager" aria-label={label} ref={pagerRef as RefObject<HTMLElement>}>
+      <span className="pager-status" aria-live="polite">
+        Showing {shown.start + 1}–{shown.end} of {total} {total === 1 ? noun[0] : noun[1]}
+      </span>
+      {shown.pages > 1 && (
+        <span className="pager-controls">
+          <button type="button" className="button button-quiet" onClick={() => goTo(shown.page - 1)} disabled={shown.page === 1}>
+            Previous
+          </button>
+          <span className="pager-page">
+            Page {shown.page} of {shown.pages}
+          </span>
+          <button type="button" className="button button-quiet" onClick={() => goTo(shown.page + 1)} disabled={shown.page === shown.pages}>
+            Next
+          </button>
+        </span>
+      )}
+    </nav>
+  );
+}
+
+type ResultRow = ScanState['results'][number];
+
+/** A row's drops: a cell under its baseline today, or with an issue still open. */
+const dropsIn = (rows: ResultRow[]) => rows.filter((row) => [row.mobile, row.desktop].some((cell) => cell?.drop || cell?.issue)).length;
+
+/** The last scan, one tab per group as in Pages. A tab names how many of its pages show a drop. */
 function Results({ data }: { data: ScanState }) {
+  const [tab, setTab] = useState<Group>('A');
   if (data.results.length === 0) return <p className="empty">No pages in the scan. Add them below.</p>;
+  const rowsOf = (group: Group) => data.results.filter((row) => (row.group ?? 'A') === group);
   return (
     <div className="panel table-panel">
       <h2 className="panel-title">Results{data.lastRun ? `, ${data.lastRun.scanId}` : ''}</h2>
+      <div className="tabs scan-group-tabs" role="tablist" aria-label="Result groups">
+        {(['A', 'B'] as const).map((group) => {
+          const rows = rowsOf(group);
+          const drops = dropsIn(rows);
+          return (
+            <button
+              key={group}
+              type="button"
+              role="tab"
+              id={`scan-results-tab-${group}`}
+              aria-selected={tab === group}
+              aria-controls="scan-results-panel"
+              className={`tab${tab === group ? ' is-on' : ''}`}
+              onClick={() => setTab(group)}
+            >
+              Group {group} · {GROUP_INFO[group].name}
+              <span className="scan-tab-count" title={`${rows.length} page${rows.length === 1 ? '' : 's'}`}>
+                {rows.length}
+              </span>
+              {drops > 0 && (
+                <span className="scan-tab-count scan-tab-alert" title={`${drops} page${drops === 1 ? '' : 's'} with a drop or an open issue`}>
+                  {drops} drop{drops === 1 ? '' : 's'}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div id="scan-results-panel" role="tabpanel" aria-labelledby={`scan-results-tab-${tab}`}>
+        {/* A key per group: each tab keeps its own page number. */}
+        <ResultsTable key={tab} group={tab} rows={rowsOf(tab)} />
+      </div>
+    </div>
+  );
+}
+
+function ResultsTable({ group, rows }: { group: Group; rows: ResultRow[] }) {
+  const paged = usePaged(rows);
+  if (rows.length === 0) return <p className="empty">No Group {group} pages in this scan.</p>;
+  return (
+    <>
       <div className="table-scroll">
         <table className="table scan-table">
+          {/* Fixed widths: an empty Desktop column keeps its share instead of Mobile taking it. */}
+          <colgroup>
+            <col className="scan-col-page" />
+            <col className="scan-col-strategy" />
+            <col className="scan-col-strategy" />
+          </colgroup>
           <thead>
             <tr>
               <th scope="col">Page</th>
-              <th scope="col">Group</th>
               <th scope="col">Mobile</th>
               <th scope="col">Desktop</th>
             </tr>
           </thead>
           <tbody>
-            {data.results.map((row) => (
+            {paged.rows.map((row) => (
               <tr key={row.url}>
                 <td>
-                  <a href={row.url} target="_blank" rel="noreferrer" className="mono" title={row.url}>
+                  <a href={row.url} target="_blank" rel="noreferrer" className="mono scan-path" title={row.url}>
                     {pathOf(row.url)}
                   </a>
                 </td>
-                <td>{row.group ?? '—'}</td>
                 <td>
                   <ResultCell cell={row.mobile} />
                 </td>
@@ -276,9 +560,13 @@ function Results({ data }: { data: ScanState }) {
           </tbody>
         </table>
       </div>
-    </div>
+      <Pager label={`Group ${group} result pages`} noun={['page', 'pages']} paged={paged} />
+    </>
   );
 }
+
+/** How a cell names an item that has no result yet. */
+const CELL_STATUS: Record<string, string> = { queued: 'Queued', running: 'Running', skipped: 'Skipped' };
 
 function ResultCell({ cell }: { cell: Cell | null }) {
   if (!cell) return <span className="muted">—</span>;
@@ -291,7 +579,9 @@ function ResultCell({ cell }: { cell: Cell | null }) {
     return (
       <div className="scan-cell">
         <span className="muted" title={cell.error ?? undefined}>
-          {cell.status === 'failed' ? `Failed${cell.error ? `: ${cell.error}` : ''}` : (cell.status ?? 'Not scanned')}
+          {/* Being measured now: 10 PSI runs, 1 to 3 minutes. */}
+          {cell.status === 'running' && <span className="spinner spinner-small" aria-hidden="true" />}
+          {cell.status === 'failed' ? `Failed${cell.error ? `: ${cell.error}` : ''}` : (CELL_STATUS[cell.status ?? ''] ?? 'Not scanned')}
         </span>
         {issue}
       </div>
@@ -304,26 +594,31 @@ function ResultCell({ cell }: { cell: Cell | null }) {
       <div className="scan-score">
         <span className={`strong text-${scoreBand(score)}`}>{score}</span>
         <span className="muted">
-          {' '}
           ({Math.round(cell.scoreMin ?? score)}–{Math.round(cell.scoreMax ?? score)})
         </span>
-        <span className={cell.verdict === 'FAIL' ? 'text-bad' : 'text-good'}> {cell.verdict}</span>
         {delta !== null && (
           <span className={cell.drop ? 'text-bad' : 'muted'} title={`Baseline ${Math.round(cell.baselineScore ?? 0)}`}>
-            {' '}
             {delta > 0 ? '+' : ''}
             {delta} vs baseline
           </span>
+        )}
+        <span className={cell.verdict === 'FAIL' ? 'text-bad' : 'text-good'}>{cell.verdict}</span>
+        {/* A link styled as a button: it opens the report page, so open-in-new-tab still works. */}
+        {cell.reportId && (
+          <a className="button button-quiet scan-report-button" href={href.report(cell.reportId)} title="Open this page's report">
+            Report
+          </a>
         )}
       </div>
       <div className="muted">
         LCP {ms(cell.lcp)} · TBT {ms(cell.tbt)} · CLS {cell.cls === null || cell.cls === undefined ? '—' : cell.cls.toFixed(3)}
       </div>
-      <div className="scan-links">
-        {cell.reportId && <a href={href.report(cell.reportId)}>Report</a>}
-        {cell.drop && <span className="text-bad">{dropLabel(cell)}</span>}
-        {issue}
-      </div>
+      {(cell.drop || issue) && (
+        <div className="scan-links">
+          {cell.drop && <span className="text-bad">{dropLabel(cell)}</span>}
+          {issue}
+        </div>
+      )}
     </div>
   );
 }
@@ -336,87 +631,246 @@ function dropLabel(cell: Cell): string {
   return 'Drop, second run pending';
 }
 
+/** Every scanned page is on this site, so a path alone is enough to add one. */
+const SITE = 'https://www.guvi.in';
+
+type Group = 'A' | 'B';
+
+const GROUP_INFO: Record<Group, { name: string; about: string }> = {
+  A: { name: 'Stable', about: 'Course and landing pages that stay for months.' },
+  B: { name: 'Campaign', about: 'Campaign pages (/mlp/, /webinar/). SEO swaps them each month for the top 6 by GA4 key events.' },
+};
+
+/**
+ * What the address box holds, as the full page address: a path ("/mlp/x" or "mlp/x") or a
+ * bare host ("www.guvi.in/x") is completed; null when it is not an http(s) address at all.
+ */
+function pageAddress(input: string): string | null {
+  const text = input.trim();
+  if (!text) return null;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+  // "/mlp/x" and "mlp/x" are paths on the site; "www.guvi.in/x" is a host without its scheme.
+  const isPath = text.startsWith('/') || (!hasScheme && !text.split('/')[0]!.includes('.'));
+  const full = isPath ? `${SITE}/${text.replace(/^\/+/, '')}` : hasScheme ? text : `https://${text}`;
+  try {
+    const parsed = new URL(full);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+type PageChange = { group?: Group; active?: boolean };
+
+/**
+ * The scan's pages, one tab per group. Each tab says what its group is for, adds pages to that
+ * group, and lists them. Turning a page on or off, or moving it to the other group, shows at once
+ * and saves in the background; a refused change goes back.
+ */
 function Pages({
   data,
   onAdd,
   onChange,
 }: {
   data: { pages: Page[]; groupBChangedAt: string | null } | undefined;
-  onAdd: (url: string, group: 'A' | 'B') => Promise<boolean>;
-  onChange: (id: string, change: { group?: 'A' | 'B'; active?: boolean }) => Promise<boolean>;
+  /** Resolves to the server's refusal, or null when the page was added. */
+  onAdd: (url: string, group: Group) => Promise<string | null>;
+  onChange: (id: string, change: PageChange) => Promise<boolean>;
 }) {
-  const [url, setUrl] = useState('');
-  const [group, setGroup] = useState<'A' | 'B'>('B');
+  const [tab, setTab] = useState<Group>('A');
+  // Changes shown before the server confirms them, by page id.
+  const [pending, setPending] = useState<Record<string, PageChange>>({});
+
+  const pages = (data?.pages ?? []).map((page) => ({ ...page, ...pending[page.id] }));
+  // Once the list from the server shows a change, it no longer needs to be overlaid.
+  useEffect(() => {
+    if (!data) return;
+    setPending((current) => {
+      const left = Object.entries(current).filter(([id, change]) => {
+        const page = data.pages.find((entry) => entry.id === id);
+        return page && Object.entries(change).some(([key, value]) => page[key as keyof Page] !== value);
+      });
+      return left.length === Object.keys(current).length ? current : Object.fromEntries(left);
+    });
+  }, [data]);
+
+  const change = (id: string, next: PageChange) => {
+    setPending((current) => ({ ...current, [id]: { ...current[id], ...next } }));
+    void onChange(id, next).then((ok) => {
+      if (ok) return;
+      setPending((current) => {
+        const { [id]: _refused, ...rest } = current;
+        return rest;
+      });
+    });
+  };
+
+  const counts = (group: Group) => {
+    const inGroup = pages.filter((page) => page.group === group);
+    return { total: inGroup.length, on: inGroup.filter((page) => page.active).length };
+  };
+
   return (
     <div className="panel table-panel">
-      <h2 className="panel-title">Pages</h2>
-      <form
-        className="scan-add"
-        onSubmit={(event: FormEvent) => {
-          event.preventDefault();
-          if (!url.trim()) return;
-          // Keep the address after a refusal (already listed, not measurable), so it can be fixed.
-          void onAdd(url.trim(), group).then((ok) => ok && setUrl(''));
-        }}
-      >
-        <input className="input" type="url" placeholder="https://www.guvi.in/mlp/…" aria-label="Page to add" value={url} onChange={(event) => setUrl(event.target.value)} required />
-        <select className="input" aria-label="Group" value={group} onChange={(event) => setGroup(event.target.value as 'A' | 'B')}>
-          <option value="A">Group A (stable)</option>
-          <option value="B">Group B (campaign)</option>
-        </select>
-        <button className="button" type="submit">
-          Add page
-        </button>
-      </form>
-      <p className="note">Last Group B change: {data?.groupBChangedAt ? when(data.groupBChangedAt) : '—'}. A page turned off stays listed and is not scanned.</p>
-      {data && (
-        <div className="table-scroll">
-          <table className="table">
-            <thead>
-              <tr>
-                <th scope="col">Page</th>
-                <th scope="col">Group</th>
-                <th scope="col">Scanned</th>
-                <th scope="col">Changed</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.pages.map((page) => (
-                <tr key={page.id} className={page.active ? undefined : 'muted'}>
-                  <td className="mono" title={page.url}>
-                    {pathOf(page.url)}
-                  </td>
-                  <td>
-                    <select
-                      className="input"
-                      aria-label={`Group of ${page.url}`}
-                      value={page.group}
-                      onChange={(event) => void onChange(page.id, { group: event.target.value as 'A' | 'B' })}
-                    >
-                      <option value="A">A</option>
-                      <option value="B">B</option>
-                    </select>
-                  </td>
-                  <td>
-                    <button
-                      className="button button-quiet"
-                      type="button"
-                      aria-pressed={page.active}
-                      aria-label={`${page.active ? 'Turn off' : 'Turn on'} ${pathOf(page.url)}`}
-                      onClick={() => void onChange(page.id, { active: !page.active })}
-                    >
-                      {page.active ? 'On: turn off' : 'Off: turn on'}
-                    </button>
-                  </td>
-                  <td className="muted">
-                    {page.updatedBy}, {when(page.updatedAt)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <div className="scan-panel-head">
+        <h2 className="panel-title">Pages</h2>
+        {data && <span className="muted scan-panel-count">{pages.filter((page) => page.active).length} scanned</span>}
+      </div>
+
+      <div className="tabs scan-group-tabs" role="tablist" aria-label="Page groups">
+        {(['A', 'B'] as const).map((group) => {
+          const { total, on } = counts(group);
+          return (
+            <button
+              key={group}
+              type="button"
+              role="tab"
+              id={`scan-tab-${group}`}
+              aria-selected={tab === group}
+              aria-controls="scan-group-panel"
+              className={`tab${tab === group ? ' is-on' : ''}`}
+              onClick={() => setTab(group)}
+            >
+              Group {group} · {GROUP_INFO[group].name}
+              {data && (
+                <span className="scan-tab-count" title={`${on} of ${total} scanned`}>
+                  {on}/{total}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <div id="scan-group-panel" role="tabpanel" aria-labelledby={`scan-tab-${tab}`}>
+        <p className="note scan-group-about">
+          {GROUP_INFO[tab].about}
+          {tab === 'B' && ` Last change: ${data?.groupBChangedAt ? when(data.groupBChangedAt) : '—'}.`}
+        </p>
+        {/* A key per group: each tab keeps its own add field and its own page number. */}
+        <AddPage key={`add-${tab}`} group={tab} onAdd={onAdd} />
+        {data && <GroupList key={`list-${tab}`} group={tab} pages={pages.filter((page) => page.group === tab)} onChange={change} />}
+      </div>
     </div>
+  );
+}
+
+function AddPage({ group, onAdd }: { group: Group; onAdd: (url: string, group: Group) => Promise<string | null> }) {
+  const [url, setUrl] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [message, setMessage] = useState<{ kind: 'error' | 'done'; text: string } | null>(null);
+  const address = pageAddress(url);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!address) {
+      setMessage({ kind: 'error', text: 'Enter a page address, like /mlp/new-campaign or https://www.guvi.in/mlp/new-campaign.' });
+      return;
+    }
+    setAdding(true);
+    const refused = await onAdd(address, group);
+    setAdding(false);
+    // A refusal (already listed, not measurable) keeps the address, so it can be fixed.
+    if (refused) {
+      setMessage({ kind: 'error', text: refused });
+      return;
+    }
+    setMessage({ kind: 'done', text: `Added ${pathOf(address)}. The next scan measures it.` });
+    setUrl('');
+  }
+
+  return (
+    <form className="scan-add" onSubmit={(event) => void submit(event)} noValidate>
+      <div className="scan-add-row">
+        <input
+          className="input scan-add-address"
+          type="text"
+          inputMode="url"
+          spellCheck={false}
+          placeholder={group === 'B' ? '/mlp/new-campaign' : '/zen-class/new-course'}
+          aria-label={`Page to add to Group ${group}`}
+          aria-describedby={`scan-add-help-${group}`}
+          aria-invalid={message?.kind === 'error' ? true : undefined}
+          value={url}
+          onChange={(event) => {
+            setUrl(event.target.value);
+            setMessage(null);
+          }}
+        />
+        <button className="button button-primary" type="submit" disabled={adding} aria-busy={adding}>
+          {adding && <span className="spinner spinner-small" aria-hidden="true" />}
+          {adding ? 'Adding' : `Add to Group ${group}`}
+        </button>
+      </div>
+      {message ? (
+        <p className={message.kind === 'error' ? 'form-error' : 'note text-good'} role={message.kind === 'error' ? 'alert' : 'status'}>
+          {message.text}
+        </p>
+      ) : (
+        <p className="note" id={`scan-add-help-${group}`}>
+          {address && url.trim() !== address ? (
+            <>
+              Adds <span className="mono">{address}</span>
+            </>
+          ) : (
+            <>A path is enough: pages are on {SITE}.</>
+          )}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function GroupList({ group, pages, onChange }: { group: Group; pages: Page[]; onChange: (id: string, change: PageChange) => void }) {
+  const paged = usePaged(pages);
+  const other: Group = group === 'A' ? 'B' : 'A';
+  if (pages.length === 0) return <p className="empty">No pages in Group {group} yet. Add one above.</p>;
+  return (
+    <>
+      <div className="table-scroll">
+        <table className="table scan-pages-table">
+          <thead>
+            <tr>
+              <th scope="col">Page</th>
+              <th scope="col">Scanned</th>
+              <th scope="col">Changed</th>
+              <th scope="col">
+                <span className="visually-hidden">Move</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {paged.rows.map((page) => (
+              <tr key={page.id} className={page.active ? undefined : 'scan-page-off'}>
+                <td className="mono" title={page.url}>
+                  <span className="scan-path">{pathOf(page.url)}</span>
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    className={`scan-toggle ${page.active ? 'is-on' : 'is-off'}`}
+                    aria-pressed={page.active}
+                    aria-label={`${pathOf(page.url)}: ${page.active ? 'scanned. Turn off' : 'not scanned. Turn on'}`}
+                    title={page.active ? 'Scanned. Click to turn off.' : 'Not scanned. Click to turn on.'}
+                    onClick={() => onChange(page.id, { active: !page.active })}
+                  >
+                    {page.active ? 'On' : 'Off'}
+                  </button>
+                </td>
+                <td className="muted">
+                  {page.updatedBy}, {when(page.updatedAt)}
+                </td>
+                <td className="num">
+                  <button type="button" className="button button-quiet scan-move" onClick={() => onChange(page.id, { group: other })}>
+                    Move to {other}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <Pager label={`Group ${group} pages`} noun={['page', 'pages']} paged={paged} />
+    </>
   );
 }

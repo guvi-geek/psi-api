@@ -141,6 +141,7 @@ function ReportHeader({ report }: { report: AggregatedReport }) {
             className="button button-quiet"
             onClick={reanalyze}
             disabled={starting}
+            aria-busy={starting}
             title={`Measure this page again: ${request.strategy}, ${request.runs} runs, ${request.stat}. Uses ${request.runs} PSI call${request.runs === 1 ? '' : 's'} from your quota and saves a new report.`}
           >
             {starting ? 'Starting' : 'Measure again'}
