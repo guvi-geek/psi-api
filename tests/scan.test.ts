@@ -425,6 +425,14 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     }) as typeof fetch;
     const scan = new DailyScan({ store, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl: notFound, sleepImpl: async () => {} });
     await expect(scan.measure({ url: 'https://www.guvi.in/zen-class/', strategy: 'mobile' })).rejects.toThrow(/Stopped after the first run: the page returned 404/);
+
+    // In a scan, a 404 page fails at once: no second try, so no second error-page report (fifth review #2).
+    await onlyPage('not-found');
+    await store.saveSettings({ strategies: ['mobile'] }, 'test', clock);
+    scan.wake = () => undefined;
+    const { scanId } = await scan.runNow('test');
+    await scan.drain();
+    expect(await store.items(scanId)).toMatchObject([{ status: 'failed', tries: 1 }]);
   });
 
   it('confirms a drop with a second run, opens one issue, stays quiet on a later bad day, and closes after 2 good days', async () => {

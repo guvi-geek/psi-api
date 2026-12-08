@@ -258,22 +258,28 @@ export class DailyScan {
       LEASE_MS / 3,
     );
     renew.unref();
+    // The lease is renewed until the result is saved, not only while measuring: saving reads the history and
+    // may ask GitHub first, and a lease that ran out there would throw away a finished 10-run measurement.
     try {
-      measured = await this.measure(item);
-    } catch (error) {
-      this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) try ${item.tries} failed: ${messageOf(error)}`);
-      await this.options.store.failItem(item, this.owner, messageOf(error), MAX_TRIES, this.now());
-      return;
+      try {
+        measured = await this.measure(item);
+      } catch (error) {
+        this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) try ${item.tries} failed: ${messageOf(error)}`);
+        // A page that returned 404 or could not be reached would fail the same way again: no second try.
+        const final = messageOf(error).startsWith('Stopped after the first run');
+        await this.options.store.failItem(item, this.owner, messageOf(error), final ? item.tries : MAX_TRIES, this.now());
+        return;
+      }
+      try {
+        await this.record(item, measured);
+      } catch (error) {
+        // Logged, not thrown: one failed write must not stop the worker for the rest of the scan. Before the
+        // result is saved, the item's lease runs out and it is measured again; after, only this item's
+        // follow-up (second run, issue, recovery count) is lost, and the log says which.
+        this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) could not be recorded: ${messageOf(error)}`);
+      }
     } finally {
       clearInterval(renew);
-    }
-    try {
-      await this.record(item, measured);
-    } catch (error) {
-      // Logged, not thrown: one failed write must not stop the worker for the rest of the scan. Before the
-      // result is saved, the item's lease runs out and it is measured again; after, only this item's
-      // follow-up (second run, issue, recovery count) is lost, and the log says which.
-      this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) could not be recorded: ${messageOf(error)}`);
     }
   }
 
