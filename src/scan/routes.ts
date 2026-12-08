@@ -42,7 +42,11 @@ function jsonOnly(req: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 /** One page and strategy of a scan, as the results table shows it. */
-function itemView(item: ScanItem | undefined, issue: { issueNumber: number; issueUrl: string } | undefined) {
+/**
+ * One page and strategy of a scan, as the results table shows it. `confirmStatus` is the state of
+ * the same-day second run of a drop, so a second run that failed does not read as still pending.
+ */
+function itemView(item: ScanItem | undefined, issue: { issueNumber: number; issueUrl: string } | undefined, confirm?: ScanItem) {
   if (!item) return issue ? { status: null, issue } : null;
   return {
     status: item.status,
@@ -57,6 +61,7 @@ function itemView(item: ScanItem | undefined, issue: { issueNumber: number; issu
     delta: item.delta,
     drop: item.drop,
     confirmed: item.confirmed ?? null,
+    confirmStatus: confirm?.status ?? null,
     reportId: item.reportId,
     error: item.status === 'failed' ? item.error : null,
     issue: issue ?? null,
@@ -80,7 +85,9 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     const { store } = scan;
     const today = istDate(now());
     const [settings, lastRun, pages, openIssues] = await Promise.all([store.settings(), store.latestRun(today), store.pages(), store.openIssues()]);
-    const items = lastRun ? (await store.items(lastRun.scanId)).filter((item) => item.kind === 'scan') : [];
+    const allItems = lastRun ? await store.items(lastRun.scanId) : [];
+    const items = allItems.filter((item) => item.kind === 'scan');
+    const confirmOf = new Map(allItems.filter((item) => item.kind === 'confirm').map((item) => [`${item.url} ${item.strategy}`, item]));
     // What Retry would put back: only for today's scan, and only once it is not running.
     const retryable = lastRun && lastRun.scanId === today && lastRun.status !== 'running' ? await store.retryable(lastRun.scanId, now()) : 0;
     const issueOf = new Map(openIssues.map((issue) => [`${issue.url} ${issue.strategy}`, { issueNumber: issue.issueNumber, issueUrl: issue.issueUrl }]));
@@ -96,8 +103,8 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     const results = [...urls].map((url) => ({
       url,
       group: groupOf.get(url) ?? itemOf.get(`${url} mobile`)?.group ?? itemOf.get(`${url} desktop`)?.group ?? null,
-      mobile: itemView(itemOf.get(`${url} mobile`), issueOf.get(`${url} mobile`)),
-      desktop: itemView(itemOf.get(`${url} desktop`), issueOf.get(`${url} desktop`)),
+      mobile: itemView(itemOf.get(`${url} mobile`), issueOf.get(`${url} mobile`), confirmOf.get(`${url} mobile`)),
+      desktop: itemView(itemOf.get(`${url} desktop`), issueOf.get(`${url} desktop`), confirmOf.get(`${url} desktop`)),
     }));
     results.sort((a, b) => String(a.group).localeCompare(String(b.group)) || a.url.localeCompare(b.url));
     return {

@@ -28,6 +28,8 @@ interface Cell {
   delta?: number | null;
   drop?: boolean;
   confirmed?: boolean | null;
+  /** The state of the same-day second run that confirms a drop, when there is one. */
+  confirmStatus?: 'queued' | 'running' | 'done' | 'failed' | 'skipped' | null;
   reportId?: string | null;
   error?: string | null;
   issue: { issueNumber: number; issueUrl: string } | null;
@@ -628,6 +630,9 @@ function dropLabel(cell: Cell): string {
   if (cell.issue) return 'Still under the issue baseline';
   if (cell.confirmed === true) return 'Drop confirmed';
   if (cell.confirmed === false) return 'Drop not confirmed';
+  // The second run never got a result: no issue opens. Retry can run it again once the scan is over.
+  if (cell.confirmStatus === 'failed') return 'Drop, second run failed';
+  if (cell.confirmStatus === 'skipped') return 'Drop, second run did not run';
   return 'Drop, second run pending';
 }
 

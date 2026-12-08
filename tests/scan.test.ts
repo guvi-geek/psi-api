@@ -358,6 +358,33 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(items[0]).toMatchObject({ drop: true, confirmed: false });
   });
 
+  it('reports a second run that failed both tries, so the view does not say it is still pending (#21 review)', async () => {
+    const url = await onlyPage('confirm-failed');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues, `confirm-failed-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    clock = new Date(clock.getTime() + DAY);
+    const { scanId } = await scan.runNow('test');
+    // The day's run drops 30 points; its second run fails both tries (a PSI error).
+    const daily = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+    await scan.record(daily, { reportId: `scan-${scanId}`, metrics: metrics(60) });
+    for (let attempt = 0; attempt < MAX_TRIES; attempt += 1) {
+      const confirm = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+      expect(confirm.kind).toBe('confirm');
+      await store.failItem(confirm, scan.owner, 'PSI timed out', MAX_TRIES, clock);
+    }
+    await store.finishRunIfDone(scanId, clock);
+    expect(issues.opened).toEqual([]);
+
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const row = (await app.inject({ method: 'GET', url: '/scan' })).json().results.find((entry: { url: string }) => entry.url === url);
+    await app.close();
+    expect(row.mobile).toMatchObject({ status: 'done', drop: true, confirmed: null, confirmStatus: 'failed' });
+  });
+
   it('keeps the drop in the results but opens nothing when the flow is off (no token)', async () => {
     const url = await onlyPage('off');
     const scan = scanWith(null);
