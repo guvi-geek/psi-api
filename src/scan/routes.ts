@@ -41,7 +41,6 @@ function jsonOnly(req: FastifyRequest, reply: FastifyReply): boolean {
   return false;
 }
 
-/** One page and strategy of a scan, as the results table shows it. */
 /**
  * One page and strategy of a scan, as the results table shows it. `confirmStatus` is the state of
  * the same-day second run of a drop, so a second run that failed does not read as still pending.

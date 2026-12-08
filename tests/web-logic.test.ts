@@ -17,6 +17,41 @@ import {
   slotsFor,
   type ReportRow,
 } from '../web/src/run.js';
+import { pageAddress } from '../web/src/scan-ui.js';
+
+describe('pageAddress (the Daily scan add-page box)', () => {
+  it('reads a path, with or without its slash, as a page on www.guvi.in', () => {
+    expect(pageAddress('/mlp/new-campaign')).toBe('https://www.guvi.in/mlp/new-campaign');
+    expect(pageAddress('mlp/new-campaign')).toBe('https://www.guvi.in/mlp/new-campaign');
+    expect(pageAddress('/')).toBe('https://www.guvi.in/');
+  });
+
+  it('keeps a path with a dot in it on the site, not as a website (code review #9)', () => {
+    expect(pageAddress('courses.html')).toBe('https://www.guvi.in/courses.html');
+    expect(pageAddress('v2.0/landing')).toBe('https://www.guvi.in/v2.0/landing');
+  });
+
+  it('reads a website without its scheme as https, and keeps a full address', () => {
+    expect(pageAddress('www.guvi.in/zen-class')).toBe('https://www.guvi.in/zen-class');
+    expect(pageAddress('staging.example.com/')).toBe('https://staging.example.com/');
+    expect(pageAddress('https://www.guvi.in/mlp/x?utm=1')).toBe('https://www.guvi.in/mlp/x?utm=1');
+  });
+
+  it('refuses an empty box and an address that is not http(s)', () => {
+    expect(pageAddress('   ')).toBeNull();
+    expect(pageAddress('ftp://www.guvi.in/')).toBeNull();
+  });
+
+  it('reads a host with a port, a query, another ending, an IP or localhost as a website (second review)', () => {
+    expect(pageAddress('staging.guvi.tech/x')).toBe('https://staging.guvi.tech/x');
+    expect(pageAddress('guvi.in:8080/x')).toBe('https://guvi.in:8080/x');
+    expect(pageAddress('example.co.uk/page')).toBe('https://example.co.uk/page');
+    expect(pageAddress('guvi.in?utm=1')).toBe('https://guvi.in/?utm=1');
+    expect(pageAddress('10.0.0.5/health')).toBe('https://10.0.0.5/health');
+    expect(pageAddress('localhost:3939/')).toBe('https://localhost:3939/');
+    expect(pageAddress('QWIK-GUVI-X.CODINGPUPPET.COM/a')).toBe('https://qwik-guvi-x.codingpuppet.com/a');
+  });
+});
 
 describe('normalizeUrl', () => {
   it('keeps an http(s) address and adds https:// to a bare host', () => {

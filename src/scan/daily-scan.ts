@@ -19,6 +19,7 @@ import {
   issueTitle,
   istDate,
   istTime,
+  previousDay,
   RECOVERY_DAYS,
   recoveryComment,
   reportLink,
@@ -129,11 +130,14 @@ export class DailyScan {
     const free = !today || (today.total === 0 && today.status !== 'running');
     if (settings.enabled && istTime(now) >= settings.timeIst && free) {
       await this.createScan('schedule', 'scheduler');
-    } else if (today?.status === 'running') {
-      await this.repairScan(today, now);
     }
     const scanId = await this.options.store.activeScanId(istDate(this.now()));
-    if (scanId) await this.options.store.expireLeases(scanId, now, MAX_TRIES);
+    if (scanId) {
+      // The scan the worker serves, whatever its day: one created near midnight is repaired too.
+      const active = await this.options.store.run(scanId);
+      if (active?.status === 'running') await this.repairScan(active, now);
+      await this.options.store.expireLeases(scanId, now, MAX_TRIES);
+    }
     this.wake();
   }
 
@@ -156,7 +160,11 @@ export class DailyScan {
     if (!run) return { scanId, items: 0, refused: 'NO_SCAN_TODAY' };
     if (run.status === 'running') return { scanId, items: 0, refused: 'SCAN_RUNNING' };
     const items = await this.options.store.retryItems(scanId, now);
-    if (items === 0) return { scanId, items, refused: 'NOTHING_TO_RETRY' };
+    if (items === 0) {
+      // Another Retry (or a confirmation run) reopened the scan meanwhile: it is running, not complete.
+      const after = await this.options.store.run(scanId);
+      return { scanId, items, refused: after?.status === 'running' ? 'SCAN_RUNNING' : 'NOTHING_TO_RETRY' };
+    }
     this.options.log.info(`daily scan ${scanId}: ${by} put ${items} failed or unfinished item(s) back in the queue`);
     this.wake();
     return { scanId, items };
@@ -182,11 +190,20 @@ export class DailyScan {
     const existing = (await this.options.store.items(run.scanId)).filter((item) => item.kind === 'scan');
     if (existing.length >= run.total) return;
     // Only one process repairs a scan, once.
-    if (!(await this.options.store.claimRepair(run.scanId, now))) return;
-    const have = new Set(existing.map((item) => `${item.url} ${item.strategy}`));
-    const missing = (await this.plannedItems(run.scanId, now)).filter((item) => !have.has(`${item.url} ${item.strategy}`));
-    await this.options.store.addItems(run.scanId, missing, existing.length + missing.length);
-    this.options.log.warn(`daily scan ${run.scanId}: ${missing.length} item(s) were missing after the scan started; added them`);
+    if (!(await this.options.store.claimRepair(run.scanId, now, REPAIR_AFTER_MS))) return;
+    try {
+      const have = new Set(existing.map((item) => `${item.url} ${item.strategy}`));
+      const missing = (await this.plannedItems(run.scanId, now)).filter((item) => !have.has(`${item.url} ${item.strategy}`));
+      await this.options.store.addItems(run.scanId, missing, existing.length + missing.length);
+      this.options.log.warn(`daily scan ${run.scanId}: ${missing.length} item(s) were missing after the scan started; added them`);
+    } catch (error) {
+      // Give the claim back: without it no later tick could repair the scan, and it would stay running all day.
+      // If this fails too, the claim's lease runs out and a later tick repairs it anyway.
+      await this.options.store.releaseRepair(run.scanId).catch((releaseError) =>
+        this.options.log.warn(`daily scan ${run.scanId}: could not give back the repair claim (${messageOf(releaseError)}); it expires in 10 minutes`),
+      );
+      throw error;
+    }
   }
 
   private async createScan(trigger: ScanRun['trigger'], by: string): Promise<{ started: boolean; scanId: string; items: number; reason?: 'NO_PAGES' }> {
@@ -388,8 +405,13 @@ export class DailyScan {
       if (open.goodDays !== 0) await store.updateIssue(open, { goodDays: 0 });
       return;
     }
-    if (open.lastGoodScanId === scanId) return;
-    const goodDays = open.goodDays + 1;
+    // The same day again, or an older day's result arriving late: it does not move the count.
+    if (open.lastGoodScanId !== null && scanId <= open.lastGoodScanId) return;
+    // Already back for RECOVERY_DAYS in a row, but the close failed: try it again on this good day.
+    const reached = open.goodDays >= RECOVERY_DAYS;
+    // "In a row": a good day counts on from the last one only when that was the day before. A day with no
+    // result between them (failed, skipped, not scanned) breaks the run, and the count starts again.
+    const goodDays = reached ? open.goodDays : open.goodDays > 0 && open.lastGoodScanId === previousDay(scanId) ? open.goodDays + 1 : 1;
     await store.updateIssue(open, { goodDays, lastGoodScanId: scanId });
     if (goodDays < RECOVERY_DAYS) return;
     if (!issues) {

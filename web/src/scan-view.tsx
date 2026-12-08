@@ -5,6 +5,7 @@ import { api, ApiError } from './api';
 import { PAGE_SIZE, pageOf } from './requests';
 import { href } from './router';
 import { scoreBand } from './run';
+import { pageAddress, SITE } from './scan-ui';
 import { useApi } from './use-api';
 
 /**
@@ -88,6 +89,11 @@ export function ScanView() {
     if (scan.data) setLast(scan.data);
   }, [scan.data]);
   const data = scan.data ?? last;
+  const [lastPages, setLastPages] = useState<typeof pages.data>(undefined);
+  useEffect(() => {
+    if (pages.data) setLastPages(pages.data);
+  }, [pages.data]);
+  const pageList = pages.data ?? lastPages;
 
   // A scan in progress fills in row by row: read it again every 20 seconds.
   const running = data?.lastRun?.status === 'running';
@@ -128,6 +134,7 @@ export function ScanView() {
       </p>
       {actionError && <p className="alert alert-bad">{actionError}</p>}
       {scan.error && data && <p className="alert alert-warn">Could not refresh: {scan.error.message}. Showing the last answer.</p>}
+      {pages.error && lastPages && <p className="alert alert-warn">Could not refresh the page list: {pages.error.message}. Showing the last list.</p>}
       {!data ? (
         <p className="muted">Loading</p>
       ) : (
@@ -135,7 +142,7 @@ export function ScanView() {
           <div className="scan-top">
             <Settings
               data={data}
-              activePages={pages.data?.pages.filter((page) => page.active).length}
+              activePages={pageList?.pages.filter((page) => page.active).length}
               onSave={(body) => act(() => api('/scan/settings', { method: 'PUT', body: JSON.stringify(body) }))}
             />
             <LastScan
@@ -148,7 +155,7 @@ export function ScanView() {
         </>
       )}
       <Pages
-        data={pages.data}
+        data={pageList}
         onAdd={async (url, group) => {
           // The add form shows its own refusal next to the fields, not in the alert at the top.
           try {
@@ -332,6 +339,8 @@ function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () => Prom
   const run = data.lastRun;
   const cells = data.results.flatMap((row) => [row.mobile, row.desktop]).filter((cell): cell is Cell => cell !== null && cell.status !== null);
   const count = (status: Cell['status']) => cells.filter((cell) => cell.status === status).length;
+  // Second runs of a drop that failed: Retry counts them too.
+  const secondRunsFailed = cells.filter((cell) => cell.confirmStatus === 'failed').length;
   const ranToday = run?.scanId === data.today;
   return (
     <div className="panel">
@@ -367,6 +376,7 @@ function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () => Prom
             <dt>Items</dt>
             <dd>
               {count('done')} done, {count('failed')} failed{run.status === 'running' ? `, ${count('queued') + count('running')} to go` : ''}
+              {secondRunsFailed > 0 ? `, ${secondRunsFailed} second run${secondRunsFailed === 1 ? '' : 's'} failed` : ''}
             </dd>
           </div>
         </dl>
@@ -402,15 +412,27 @@ function ScanAction({
     setBusy(true);
     void action().finally(() => setBusy(false));
   };
+  // Today's scan running: nothing to start.
+  if (run?.status === 'running' && ranToday) return <p className="note">Today's scan is running. Results fill in as each page finishes.</p>;
+  // An earlier day's scan still running (past midnight, or stuck): Run now starts today's and stops it.
+  if (run?.status === 'running') {
+    return (
+      <div className="scan-action">
+        <button className="button button-primary" type="button" disabled={busy} aria-busy={busy} onClick={() => press(onRun)}>
+          {busy ? 'Starting' : 'Run now'}
+        </button>
+        <p className="note">The scan of {run.scanId} is still running. Run now starts today's scan and stops it; its unmeasured pages are skipped.</p>
+      </div>
+    );
+  }
   // A day whose scan had no items (no page was on) is not scanned yet: it can start again.
-  if (!ranToday || (run?.total === 0 && run.status !== 'running')) {
+  if (!ranToday || run?.total === 0) {
     return (
       <button className="button button-primary" type="button" disabled={busy} aria-busy={busy} onClick={() => press(onRun)}>
         {busy ? 'Starting' : 'Run now'}
       </button>
     );
   }
-  if (run?.status === 'running') return <p className="note">Today's scan is running. Results fill in as each page finishes.</p>;
   if (retryable > 0) {
     const label = run?.status === 'stopped' ? 'Retry unfinished' : 'Retry failed';
     return (
@@ -418,7 +440,10 @@ function ScanAction({
         <button className="button button-primary" type="button" disabled={busy} aria-busy={busy} onClick={() => press(onRetry)}>
           {busy ? 'Queuing' : `${label} (${retryable})`}
         </button>
-        <p className="note">Measures only the {retryable} item{retryable === 1 ? '' : 's'} without a result today. Pages already measured today are not run again.</p>
+        <p className="note">
+          Measures only the {retryable} item{retryable === 1 ? '' : 's'} without a result today, second runs of a drop included. Pages already
+          measured today are not run again.
+        </p>
       </div>
     );
   }
@@ -636,34 +661,12 @@ function dropLabel(cell: Cell): string {
   return 'Drop, second run pending';
 }
 
-/** Every scanned page is on this site, so a path alone is enough to add one. */
-const SITE = 'https://www.guvi.in';
-
 type Group = 'A' | 'B';
 
 const GROUP_INFO: Record<Group, { name: string; about: string }> = {
   A: { name: 'Stable', about: 'Course and landing pages that stay for months.' },
   B: { name: 'Campaign', about: 'Campaign pages (/mlp/, /webinar/). SEO swaps them each month for the top 6 by GA4 key events.' },
 };
-
-/**
- * What the address box holds, as the full page address: a path ("/mlp/x" or "mlp/x") or a
- * bare host ("www.guvi.in/x") is completed; null when it is not an http(s) address at all.
- */
-function pageAddress(input: string): string | null {
-  const text = input.trim();
-  if (!text) return null;
-  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
-  // "/mlp/x" and "mlp/x" are paths on the site; "www.guvi.in/x" is a host without its scheme.
-  const isPath = text.startsWith('/') || (!hasScheme && !text.split('/')[0]!.includes('.'));
-  const full = isPath ? `${SITE}/${text.replace(/^\/+/, '')}` : hasScheme ? text : `https://${text}`;
-  try {
-    const parsed = new URL(full);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
-  } catch {
-    return null;
-  }
-}
 
 type PageChange = { group?: Group; active?: boolean };
 

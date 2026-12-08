@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildServer } from '../src/server.js';
 import { FileStore } from '../src/report-store.js';
 import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
-import { baselineOf, isDrop, isRecovered, issueBody, issueTitle, istDate, istTime, type ItemMetrics } from '../src/scan/rules.js';
+import { baselineOf, isDrop, isRecovered, issueBody, issueTitle, istDate, istTime, previousDay, type ItemMetrics } from '../src/scan/rules.js';
 
 const day = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS', reportId = `r${score}`): ItemMetrics & { reportId: string } => ({
   score,
@@ -24,6 +24,14 @@ describe('IST dates and times', () => {
     expect(istDate(new Date('2026-12-08T18:30:00Z'))).toBe('2026-12-09');
     expect(istTime(new Date('2026-12-08T01:30:00Z'))).toBe('07:00');
     expect(istTime(new Date('2026-06-08T01:29:00Z'))).toBe('06:59');
+  });
+});
+
+describe('previousDay', () => {
+  it('is the calendar day before, across a month and a year', () => {
+    expect(previousDay('2026-12-08')).toBe('2026-12-07');
+    expect(previousDay('2026-03-01')).toBe('2026-02-28');
+    expect(previousDay('2027-01-01')).toBe('2026-12-31');
   });
 });
 

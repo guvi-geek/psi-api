@@ -7,7 +7,7 @@ import { ObjectId } from 'mongodb';
 import { atomicUpsert, claimOne, count, find, findOne, getDBName, insert, insertMany, update } from '../db/mongo.js';
 import type { IndexSpec } from '../db/mongo-store.js';
 import type { Strategy } from '../types.js';
-import type { Baseline, ItemMetrics } from './rules.js';
+import { nextDay, type Baseline, type ItemMetrics } from './rules.js';
 
 export const SCAN_COLLECTIONS = {
   pages: 'scanPages',
@@ -190,6 +190,8 @@ export class ScanStore {
    * caller creates the scan, and only that caller queues its items.
    */
   async createScan(scanId: string, items: ScanItem[], trigger: ScanRun['trigger'], by: string, now: Date): Promise<boolean> {
+    // Two starts of the same day at once (Run now and the minute tick): MongoDB 3.6 does not retry
+    // the losing upsert, which fails on the unique scanId. That is "already exists", not an error.
     const created = await atomicUpsert<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId }, {
       status: 'running',
       trigger,
@@ -199,6 +201,9 @@ export class ScanStore {
       total: items.length,
       done: 0,
       failed: 0,
+    }).catch((error: unknown) => {
+      if ((error as { code?: unknown } | null)?.code === 11000) return { upsertedCount: 0 };
+      throw error;
     });
     if (created.upsertedCount !== 1) {
       // A day whose scan had no items (no page was on) has not been scanned: it may start again.
@@ -278,19 +283,33 @@ export class ScanStore {
    * Claims a scan's one repair: true for the single caller that may add its missing items,
    * so two processes never add the same items twice.
    */
-  async claimRepair(scanId: string, now: Date): Promise<boolean> {
-    const result = await update<ScanRun & { repairedAt: Date }>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running', repairedAt: { $exists: false } }, { repairedAt: now });
+  async claimRepair(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+    // A lease, not a one-time flag: a claim never taken (null), given back after a failed repair (null),
+    // or older than the lease (its holder crashed, or lost the connection it would give it back on).
+    const result = await update<ScanRun & { repairedAt: Date | null }>(
+      this.db,
+      SCAN_COLLECTIONS.runs,
+      { scanId, status: 'running', $or: [{ repairedAt: null }, { repairedAt: { $lt: new Date(now.getTime() - leaseMs) } }] } as Partial<ScanRun>,
+      { repairedAt: now },
+    );
     return result.matchedCount === 1;
   }
 
-/**
+  /** Gives back the repair claim after a failed repair, so the next tick tries again. */
+  async releaseRepair(scanId: string): Promise<void> {
+    await update<ScanRun & { repairedAt: Date | null }>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { repairedAt: null });
+  }
+
+  /**
    * The items of a finished or stopped scan that never got a result: failed, skipped when the
    * scan was stopped, or left running by a process that died. A retry puts them back.
    */
   private retryFilter(scanId: string, now: Date) {
     return {
       scanId,
-      $or: [{ status: { $in: ['failed', 'skipped'] } }, { status: 'running', leaseUntil: { $lt: now } }],
+      // 'queued' too: under a scan that is not running, a queued item is one a Retry put back but could
+      // not reopen the scan for (its second write failed). Only a scan that is not running is retried.
+      $or: [{ status: { $in: ['failed', 'skipped', 'queued'] } }, { status: 'running', leaseUntil: { $lt: now } }],
     };
   }
 
@@ -304,8 +323,11 @@ export class ScanStore {
    * scan. Returns how many went back. Only a scan that is not running can be retried.
    */
   async retryItems(scanId: string, now: Date): Promise<number> {
-    const reopened = await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: { $in: ['done', 'stopped'] } }, { status: 'running', finishedAt: null });
-    if (reopened.matchedCount === 0) return 0;
+    const run = await this.run(scanId);
+    if (!run || (run.status !== 'done' && run.status !== 'stopped')) return 0;
+    // Items first, then the scan. A worker only reads a running scan: queued items under a scan that is
+    // still done wait unseen, and once the scan reopens they are there to claim. In the other order a
+    // worker could find the reopened scan with nothing queued and mark it done again, stranding them.
     const result = await update<ScanItem>(
       this.db,
       SCAN_COLLECTIONS.items,
@@ -313,9 +335,18 @@ export class ScanStore {
       { status: 'queued', tries: 0, error: null, leaseOwner: null, leaseUntil: null, finishedAt: null },
       { multi: true },
     );
-    // Nothing to retry after all: the scan was complete, so it is done again.
-    if (result.modifiedCount === 0) await this.finishRunIfDone(scanId, now);
-    return result.modifiedCount;
+    // Matched, not modified: items already queued by a Retry whose reopen failed change nothing here,
+    // but still need the scan reopened.
+    if (result.matchedCount === 0) return 0;
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: { $in: ['done', 'stopped'] } }, { status: 'running', finishedAt: null });
+    // The next day's scan, if it started meanwhile (a Retry at midnight), owns the workers: this day goes
+    // back to stopped rather than stay running with no worker to finish it.
+    const newer = await count<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: nextDay(scanId) });
+    if (newer > 0) {
+      await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running' }, { status: 'stopped', finishedAt: now });
+      return 0;
+    }
+    return result.matchedCount;
   }
 
   /** Adds a running scan's missing daily items, and sets its total to the full count. */

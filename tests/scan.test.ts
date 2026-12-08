@@ -216,6 +216,126 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 0, failed: 1 });
   });
 
+  it('recovers items a Retry queued when it could not reopen the scan, and never serves them under a done scan (code review #1)', async () => {
+    await onlyPage('retry-recover');
+    const scan = scanWith(null, `retry-recover-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    for (let attempt = 0; attempt < MAX_TRIES; attempt += 1) {
+      const item = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+      await store.failItem(item, scan.owner, 'PSI timed out', MAX_TRIES, clock);
+    }
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', failed: 1 });
+    // A Retry whose first write landed (item queued) and whose second (reopen the scan) failed.
+    await store.updateItems({ scanId, status: 'failed' }, { status: 'queued', tries: 0, error: null });
+    // A worker serves only running scans: the queued item waits unseen, so it cannot be half-run.
+    expect(await store.activeScanId(scanId)).not.toBe(scanId);
+    // It still counts as needing a retry, and the next Retry reopens the scan.
+    expect(await store.retryable(scanId, clock)).toBe(1);
+    expect(await scan.retryToday('test')).toEqual({ scanId, items: 1 });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running' });
+    expect(await store.claim(scanId, scan.owner, clock, LEASE_MS)).toMatchObject({ status: 'running', tries: 1 });
+  });
+
+  it('stops a retried day again when a newer day scan has started meanwhile (midnight)', async () => {
+    await onlyPage('retry-midnight');
+    const scan = scanWith(null, `retry-midnight-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    for (let attempt = 0; attempt < MAX_TRIES; attempt += 1) {
+      const item = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+      await store.failItem(item, scan.owner, 'PSI timed out', MAX_TRIES, clock);
+    }
+    await store.finishRunIfDone(scanId, clock);
+    // The next day's scan started while this Retry was on its way.
+    const nextDay = istDate(new Date(clock.getTime() + DAY));
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: nextDay }, { status: 'running', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: null, total: 1, done: 0, failed: 0 });
+    expect(await store.retryItems(scanId, clock)).toBe(0);
+    expect(await store.run(scanId)).toMatchObject({ status: 'stopped' });
+  });
+
+  it('starts one scan when two starts of the same day race, with no error (code review #4)', async () => {
+    const url = await onlyPage('race');
+    const scanId = istDate(clock);
+    const item = () => ({
+      scanId, url, group: 'A' as const, strategy: 'mobile' as const, kind: 'scan' as const, order: 0, status: 'queued' as const,
+      tries: 0, leaseOwner: null, leaseUntil: null, reportId: null, error: null, createdAt: clock, startedAt: null, finishedAt: null,
+      baseline: null, delta: null, drop: false,
+    });
+    const results = await Promise.all([
+      store.createScan(scanId, [item()], 'manual', 'a', clock),
+      store.createScan(scanId, [item()], 'schedule', 'scheduler', clock),
+      store.createScan(scanId, [item()], 'manual', 'c', clock),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await store.items(scanId)).toHaveLength(1);
+  });
+
+  it('tries a failed repair again on the next tick (code review #3)', async () => {
+    await onlyPage('repair-retry');
+    const scanId = istDate(clock);
+    // A scan cut off before its items were inserted.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'running', trigger: 'manual', startedBy: 'test', startedAt: clock, finishedAt: null, total: 1, done: 0, failed: 0 });
+    // The first repair loses its connection while adding the items.
+    let failures = 1;
+    class FlakyStore extends ScanStore {
+      override async addItems(...args: Parameters<ScanStore['addItems']>) {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error('connection reset');
+        }
+        return super.addItems(...args);
+      }
+    }
+    const flaky = new FlakyStore(`test-${tag}-repair`);
+    await flaky.saveSettings({ strategies: ['mobile'] }, 'test', clock);
+    const scan = new DailyScan({ store: flaky, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
+    scan.wake = () => undefined;
+    clock = new Date(clock.getTime() + 11 * 60 * 1000);
+    await expect(scan.tick()).rejects.toThrow('connection reset');
+    expect(await store.items(scanId)).toHaveLength(0);
+    // The claim was given back: the next tick repairs the scan.
+    await scan.tick();
+    expect(await store.items(scanId)).toHaveLength(1);
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1 });
+  });
+
+  it('lets the repair claim of a crashed process run out, so a later tick repairs the scan (code review #3)', async () => {
+    await onlyPage('repair-lease');
+    const scanId = istDate(clock);
+    // A scan cut off before its items were inserted, whose repair claim was taken by a process that then died.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'running', trigger: 'manual', startedBy: 'test', startedAt: clock, finishedAt: null, total: 1, done: 0, failed: 0 });
+    const crashedAt = new Date(clock.getTime() + 11 * 60 * 1000);
+    await update('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { repairedAt: crashedAt });
+    const own = new ScanStore(`test-${tag}-lease`);
+    await own.saveSettings({ strategies: ['mobile'] }, 'test', clock);
+    const scan = new DailyScan({ store: own, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
+    scan.wake = () => undefined;
+    // Within the lease: the claim still holds.
+    clock = new Date(crashedAt.getTime() + 5 * 60 * 1000);
+    await scan.tick();
+    expect(await store.items(scanId)).toHaveLength(0);
+    // Past it: a tick takes the claim over and repairs.
+    clock = new Date(crashedAt.getTime() + 11 * 60 * 1000);
+    await scan.tick();
+    expect(await store.items(scanId)).toHaveLength(1);
+  });
+
+  it('repairs a scan from an earlier day that the worker still serves (code review #2, second review)', async () => {
+    await onlyPage('repair-yesterday');
+    const yesterday = istDate(clock);
+    // Cut off near midnight: the scan is from the day before the one the clock is now in.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: yesterday }, { status: 'running', trigger: 'manual', startedBy: 'test', startedAt: clock, finishedAt: null, total: 1, done: 0, failed: 0 });
+    const own = new ScanStore(`test-${tag}-yesterday`);
+    await own.saveSettings({ enabled: false, strategies: ['mobile'] }, 'test', clock);
+    const scan = new DailyScan({ store: own, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
+    scan.wake = () => undefined;
+    clock = new Date(clock.getTime() + DAY);
+    expect(await store.run(istDate(clock))).toBeNull();
+    await scan.tick();
+    expect(await store.items(yesterday)).toHaveLength(1);
+    expect(await store.run(yesterday)).toMatchObject({ status: 'running', total: 1 });
+  });
+
   it('does not finish a scan before all its items exist', async () => {
     await onlyPage('guard');
     const scanId = istDate(clock);
@@ -341,6 +461,57 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.comments.map((comment) => comment.number)).toEqual([101]);
     expect(issues.comments[0]!.body).toContain('Back at the baseline for 2 days in a row');
     expect(issues.closed).toEqual([101]);
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+  });
+
+  it('counts good days only when they follow each other (code review #5)', async () => {
+    const url = await onlyPage('in-a-row');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues, `in-a-row-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    // A good day, then two days with no result (not scanned), then another good day: not "2 in a row".
+    await scanDay(scan, 1, 89);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(1);
+    await scanDay(scan, 3, 89);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(1);
+    expect(issues.closed).toEqual([]);
+    // The next day follows it: now it closes.
+    await scanDay(scan, 1, 89);
+    expect(issues.closed).toEqual([101]);
+  });
+
+  it('tries a failed close again on the next good day, even after a day without a result (second review)', async () => {
+    const url = await onlyPage('close-retry');
+    let closeFailures = 1;
+    class FlakyIssues extends FakeIssues {
+      override async close(number: number) {
+        if (closeFailures > 0) {
+          closeFailures -= 1;
+          throw new Error('GitHub 502');
+        }
+        return super.close(number);
+      }
+    }
+    const issues = new FlakyIssues();
+    const scan = scanWith(issues, `close-retry-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    // Two good days in a row: the comment is posted, the close fails.
+    await scanDay(scan, 1, 89);
+    await scanDay(scan, 1, 89);
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.closed).toEqual([]);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(2);
+    // A day with no result, then a good day: the close is tried again, with no second comment.
+    await scanDay(scan, 2, 89);
+    expect(issues.closed).toEqual([101]);
+    expect(issues.comments).toHaveLength(1);
     expect(await store.openIssue(url, 'mobile')).toBeNull();
   });
 

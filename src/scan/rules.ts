@@ -18,6 +18,16 @@ export function istTime(now: Date): string {
   return new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(11, 16);
 }
 
+/** The IST day after a scan day ("2026-12-08" → "2026-12-09"). */
+export function nextDay(scanId: string): string {
+  return new Date(Date.parse(`${scanId}T00:00:00Z`) + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+/** The IST day before a scan day ("2026-12-08" → "2026-12-07"). */
+export function previousDay(scanId: string): string {
+  return new Date(Date.parse(`${scanId}T00:00:00Z`) - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 export type Verdict = 'PASS' | 'FAIL';
 
 /** The numbers a scan item keeps from its report. */
