@@ -39,7 +39,8 @@ export interface ScanPage {
 }
 
 export interface ScanSettings {
-  name: 'daily';
+  /** "daily": the server's settings. Tests use their own name, so they never switch a server's scan on. */
+  name: string;
   enabled: boolean;
   /** `HH:MM`, India time. */
   timeIst: string;
@@ -124,19 +125,21 @@ export interface PerfIssue {
 
 /** The MongoDB side of the daily scan, in the server's database. */
 export class ScanStore {
+  constructor(private readonly settingsName = 'daily') {}
+
   private get db() {
     return getDBName();
   }
 
   async settings(): Promise<ScanSettings> {
-    const doc = await findOne<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: 'daily' }, { projection: { _id: 0 } });
-    return { ...DEFAULT_SETTINGS, ...(doc ?? {}) };
+    const doc = await findOne<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: this.settingsName }, { projection: { _id: 0 } });
+    return { ...DEFAULT_SETTINGS, name: this.settingsName, ...(doc ?? {}) };
   }
 
   async saveSettings(change: Partial<Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies'>>, by: string, now: Date) {
     // Only the fields sent are written: two people changing different settings keep both changes.
     // A field never written reads as its default (settings()).
-    await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: 'daily' }, { ...change, updatedAt: now, updatedBy: by }, { upsert: true });
+    await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: this.settingsName }, { ...change, updatedAt: now, updatedBy: by }, { upsert: true });
     return this.settings();
   }
 

@@ -65,7 +65,8 @@ const metrics = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS'): ItemMetrics 
 
 // Each scan day is a dozen round trips to the dev MongoDB through the tunnel: the flow test runs 7 days.
 describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_000 }, () => {
-  const store = new ScanStore();
+  // Its own settings document: a server pointed at PSI-API-test reads "daily" and must never see these tests switch it on.
+  const store = new ScanStore(`test-${randomBytes(4).toString('hex')}`);
   let previousDb: string | undefined;
   let dir: string;
   // 07:30 IST on a random day between 2200 and about 2470: no other run uses it.
