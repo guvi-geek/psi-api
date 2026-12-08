@@ -210,6 +210,10 @@ export class DailyScan {
       fetchImpl: this.options.fetchImpl,
       sleepImpl: this.options.sleepImpl,
     });
+    // A page that returned 404 or could not be reached is measured once and stops: its numbers describe
+    // an error page, so they must not enter the baseline or open a speed-drop issue.
+    const stopped = result.warnings.find((warning) => warning.startsWith('Stopped after the first run'));
+    if (stopped) throw new Error(stopped);
     // An unsaved report has nothing to link to: try the item again.
     if (!result.saved) throw new Error(result.warnings.find((warning) => warning.startsWith('Measured, but')) ?? 'the report was not saved');
     return { reportId: result.report.reportId, metrics: metricsOf(result.report) };

@@ -1157,7 +1157,7 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 **How a day runs**
 
 - A tick once a minute: when the switch is on, the time in India is past the scan time (default 07:00 IST) and today has no scan, it starts one. The scan's id is the IST date, created with an upsert on a unique index, so a restart or a second server never starts a second scan that day. **Run now** starts today's scan, but only if none ran today.
-- Each active page and strategy is one item in a queue. One worker per server takes one item at a time with a 10-minute lease; an expired lease goes back to the queue, and an item gets at most 2 tries. Each item is one 10-run measurement (median), saved like a UI report, so it opens in the UI and shows in the report list. One item takes 1–3 minutes; 19 pages on both strategies is 380 PSI calls a day.
+- Each active page and strategy is one item in a queue. One worker per server takes one item at a time with a 10-minute lease; an expired lease goes back to the queue, and an item gets at most 2 tries. Each item is one 10-run measurement (median), saved like a UI report, so it opens in the UI and shows in the report list. One item takes 1–3 minutes; 19 pages on both strategies is 380 PSI calls a day. A page that returns 404 or cannot be reached is measured once and its item fails with that reason, so an error page never enters a baseline or opens an issue.
 
 **Drops and issues**
 

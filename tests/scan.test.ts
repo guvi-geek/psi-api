@@ -197,6 +197,19 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });
 
+  it('fails an item whose page returned 404, so an error page never enters the baseline', async () => {
+    const notFound = (async () => {
+      const raw = JSON.parse(JSON.stringify(ALL));
+      raw.lighthouseResult.fetchTime = new Date(Date.UTC(2026, 1, 1) + calls++ * 1000).toISOString();
+      raw.lighthouseResult.audits['network-requests'] = {
+        details: { type: 'table', items: [{ url: raw.lighthouseResult.finalUrl, resourceType: 'Document', statusCode: 404, transferSize: 1000 }] },
+      };
+      return new Response(JSON.stringify(raw), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const scan = new DailyScan({ store, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl: notFound, sleepImpl: async () => {} });
+    await expect(scan.measure({ url: 'https://www.guvi.in/zen-class/', strategy: 'mobile' })).rejects.toThrow(/Stopped after the first run: the page returned 404/);
+  });
+
   it('confirms a drop with a second run, opens one issue, stays quiet on a later bad day, and closes after 2 good days', async () => {
     const url = await onlyPage('flow');
     const issues = new FakeIssues();
