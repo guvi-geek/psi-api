@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildServer } from '../src/server.js';
 import { FileStore } from '../src/report-store.js';
 import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
-import { baselineOf, isDrop, issueBody, issueTitle, istDate, istTime, type ItemMetrics } from '../src/scan/rules.js';
+import { baselineOf, isDrop, isRecovered, issueBody, issueTitle, istDate, istTime, type ItemMetrics } from '../src/scan/rules.js';
 
 const day = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS', reportId = `r${score}`): ItemMetrics & { reportId: string } => ({
   score,
@@ -56,6 +56,18 @@ describe('a drop', () => {
     expect(isDrop(baseline, { score: 89, verdict: 'FAIL' })).toBe(true);
     // Already failing: a FAIL is not a new drop unless the score falls.
     expect(isDrop({ score: 60, verdict: 'FAIL' }, { score: 58, verdict: 'FAIL' })).toBe(false);
+  });
+});
+
+describe('a recovery', () => {
+  const baseline = { score: 90, verdict: 'PASS' as const };
+  it('is back within 5 points of the baseline, stricter than not being a drop', () => {
+    expect(isRecovered(baseline, { score: 85, verdict: 'PASS' })).toBe(true);
+    expect(isRecovered(baseline, { score: 95, verdict: 'PASS' })).toBe(true);
+    // 9 points down is not a drop, but not back at the baseline either.
+    expect(isDrop(baseline, { score: 81, verdict: 'PASS' })).toBe(false);
+    expect(isRecovered(baseline, { score: 81, verdict: 'PASS' })).toBe(false);
+    expect(isRecovered(baseline, { score: 90, verdict: 'FAIL' })).toBe(false);
   });
 });
 

@@ -1164,7 +1164,7 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 - The baseline for a page and strategy is the median score of its last 7 finished days before today. Drops are checked once it has 3.
 - A drop is the verdict going from PASS to FAIL, or the score 10 or more points under the baseline. A second run of that item the same day confirms it: single runs of campaign pages move by up to 37 points.
 - A confirmed drop opens one issue in `GITHUB_ISSUES_REPO` with the label `perf-drop`: `Speed drop: <path> (<strategy>), score <baseline> to <today>`, with a table of today against the baseline (score, LCP, TBT, CLS, FCP, Speed Index) and links to the reports. There is one open issue per page and strategy; a later failing day adds no comment.
-- While an issue is open, each day is compared with the baseline frozen when it opened, so failing days cannot pull the baseline down and fake a recovery. After 2 days in a row back at it, the server comments with the numbers and closes the issue.
+- While an issue is open, each day is compared with the baseline frozen when it opened, so failing days cannot pull the baseline down and fake a recovery. After 2 days in a row back at it (within 5 points, and the verdict not turned from PASS to FAIL), the server comments with the numbers and closes the issue. A page turned off while its issue is open keeps its row in the view.
 - Without `GITHUB_ISSUES_TOKEN` the issue flow is off: the scan runs and the view shows drops, and the log says the flow is off. If GitHub refuses the `perf-drop` label, the issue opens without it; create the label once in the repository.
 
 **Pages**

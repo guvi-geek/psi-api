@@ -55,6 +55,8 @@ export const BASELINE_MIN_DAYS = 3;
 export const DROP_POINTS = 10;
 /** Good days in a row that close an issue. */
 export const RECOVERY_DAYS = 2;
+/** A good day is within this many points of the frozen baseline: half the drop threshold, so a page does not open and close an issue by hovering near it. */
+export const RECOVERY_POINTS = 5;
 
 function median(values: number[]): number | null {
   if (values.length === 0) return null;
@@ -89,6 +91,15 @@ export function baselineOf(history: Array<ItemMetrics & { reportId?: string | nu
 export function isDrop(baseline: Pick<Baseline, 'score' | 'verdict'>, today: Pick<ItemMetrics, 'score' | 'verdict'>): boolean {
   if (baseline.verdict === 'PASS' && today.verdict === 'FAIL') return true;
   return today.score <= baseline.score - DROP_POINTS;
+}
+
+/**
+ * Back at the baseline: the score within RECOVERY_POINTS of it, and the verdict not turned
+ * from PASS to FAIL. Stricter than "not a drop", so an issue does not close at 9 points down.
+ */
+export function isRecovered(baseline: Pick<Baseline, 'score' | 'verdict'>, today: Pick<ItemMetrics, 'score' | 'verdict'>): boolean {
+  if (baseline.verdict === 'PASS' && today.verdict === 'FAIL') return false;
+  return today.score >= baseline.score - RECOVERY_POINTS;
 }
 
 /** The path of a page, for the issue title: "/" for the home page. */

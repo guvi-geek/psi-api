@@ -14,6 +14,7 @@ import {
   BASELINE_DAYS,
   baselineOf,
   isDrop,
+  isRecovered,
   issueBody,
   issueTitle,
   istDate,
@@ -28,6 +29,8 @@ import type { PageGroup, ScanItem, ScanRun, ScanStore } from './scan-store.js';
 export const TICK_MS = 60 * 1000;
 export const LEASE_MS = 10 * 60 * 1000;
 export const MAX_TRIES = 2;
+/** How long a scan's creator has to insert its items before a tick adds any that are missing. */
+export const REPAIR_AFTER_MS = 2 * 60 * 1000;
 /** Confirmations are claimed after every daily item. */
 const CONFIRM_ORDER = 100_000;
 
@@ -119,8 +122,11 @@ export class DailyScan {
   async tick(): Promise<void> {
     const now = this.now();
     const settings = await this.options.store.settings();
-    if (settings.enabled && istTime(now) >= settings.timeIst && !(await this.options.store.run(istDate(now)))) {
+    const today = await this.options.store.run(istDate(now));
+    if (settings.enabled && istTime(now) >= settings.timeIst && !today) {
       await this.createScan('schedule', 'scheduler');
+    } else if (today?.status === 'running') {
+      await this.repairScan(today, now);
     }
     const scanId = await this.options.store.activeScanId(istDate(this.now()));
     if (scanId) await this.options.store.expireLeases(scanId, now, MAX_TRIES);
@@ -134,16 +140,34 @@ export class DailyScan {
     return result;
   }
 
-  private async createScan(trigger: ScanRun['trigger'], by: string) {
-    const now = this.now();
-    const scanId = istDate(now);
+  /** The day's items: one per active page and strategy, mobile first. */
+  private async plannedItems(scanId: string, now: Date): Promise<ScanItem[]> {
     const settings = await this.options.store.settings();
     const pages = (await this.options.store.pages()).filter((page) => page.active);
     // Mobile first: every page's mobile item comes before any desktop item.
     const strategies: Strategy[] = (['mobile', 'desktop'] as const).filter((strategy) => settings.strategies.includes(strategy));
-    const items: ScanItem[] = strategies.flatMap((strategy, s) =>
-      pages.map((page, p) => newItem(scanId, page.url, page.group, strategy, 'scan', s * 1000 + p, now)),
-    );
+    return strategies.flatMap((strategy, s) => pages.map((page, p) => newItem(scanId, page.url, page.group, strategy, 'scan', s * 1000 + p, now)));
+  }
+
+  /**
+   * A scan created but cut off before all its items were inserted (a restart, a dropped
+   * connection) would stay "running" all day with Run now refused. Once the creator has had
+   * REPAIR_AFTER_MS to finish, the tick adds the missing items (add-only) and fixes the total.
+   */
+  private async repairScan(run: ScanRun, now: Date): Promise<void> {
+    if (now.getTime() - new Date(run.startedAt).getTime() < REPAIR_AFTER_MS) return;
+    const existing = (await this.options.store.items(run.scanId)).filter((item) => item.kind === 'scan');
+    if (existing.length >= run.total) return;
+    const have = new Set(existing.map((item) => `${item.url} ${item.strategy}`));
+    const missing = (await this.plannedItems(run.scanId, now)).filter((item) => !have.has(`${item.url} ${item.strategy}`));
+    await this.options.store.addItems(run.scanId, missing, existing.length + missing.length);
+    this.options.log.warn(`daily scan ${run.scanId}: ${missing.length} item(s) were missing after the scan started; added them`);
+  }
+
+  private async createScan(trigger: ScanRun['trigger'], by: string) {
+    const now = this.now();
+    const scanId = istDate(now);
+    const items = await this.plannedItems(scanId, now);
     const started = await this.options.store.createScan(scanId, items, trigger, by, now);
     if (started) this.options.log.info(`daily scan ${scanId} started (${trigger}): ${items.length} items`);
     return { started, scanId, items: items.length };
@@ -249,7 +273,7 @@ export class DailyScan {
     }
 
     if (open) {
-      await this.trackRecovery(open, item.scanId, drop, metrics, reportId);
+      await this.trackRecovery(open, item.scanId, isRecovered(open.baseline, metrics), metrics, reportId);
     } else if (drop) {
       // Single runs move a lot: confirm with one more run of the same item today.
       await store.addItem({
@@ -322,12 +346,12 @@ export class DailyScan {
   private async trackRecovery(
     open: NonNullable<Awaited<ReturnType<ScanStore['openIssue']>>>,
     scanId: string,
-    drop: boolean,
+    recovered: boolean,
     metrics: ItemMetrics,
     reportId: string,
   ): Promise<void> {
     const { store, issues, log } = this.options;
-    if (drop) {
+    if (!recovered) {
       if (open.goodDays !== 0) await store.updateIssue(open, { goodDays: 0 });
       return;
     }

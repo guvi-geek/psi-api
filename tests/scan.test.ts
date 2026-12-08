@@ -182,6 +182,16 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'running', trigger: 'manual', startedBy: 'test', startedAt: clock, finishedAt: null, total: 2, done: 0, failed: 0 });
     await store.finishRunIfDone(scanId, clock);
     expect(await store.run(scanId)).toMatchObject({ status: 'running' });
+
+    // The creator never came back: a tick after 2 minutes adds the planned items, and the scan can finish.
+    const scan = scanWith(null);
+    clock = new Date(clock.getTime() + 3 * 60 * 1000);
+    await scan.tick();
+    const items = await store.items(scanId);
+    expect(items.map((item) => `${item.strategy} ${item.status}`)).toEqual(['mobile queued']);
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1 });
+    await scan.tick();
+    expect(await store.items(scanId)).toHaveLength(1);
   });
 
   it('measures an item with one runReport, saves its report, and finishes the scan', async () => {
@@ -234,7 +244,11 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.opened).toHaveLength(1);
     expect(issues.comments).toHaveLength(0);
 
-    // Days 6 and 7: back within 10 points of the frozen baseline (90). The second good day closes it.
+    // 84 is not a drop (6 under) but not back at the baseline either: no good day.
+    await scanDay(scan, 1, 84);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(0);
+
+    // Days 7 and 8: back within 5 points of the frozen baseline (90). The second good day closes it.
     await scanDay(scan, 1, 85);
     expect(issues.closed).toEqual([]);
     expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(1);
@@ -309,6 +323,10 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(patched.json()).toMatchObject({ group: 'A', active: false });
     expect((await app.inject({ method: 'PATCH', url: '/scan/pages/000000000000000000000000', headers: json, payload: { active: true } })).statusCode).toBe(404);
     expect((await app.inject({ method: 'PATCH', url: `/scan/pages/${id}`, headers: json, payload: {} })).statusCode).toBe(400);
+    // A page turned off while its issue is open keeps its row, with the issue, so it is not forgotten.
+    await store.addIssue({ url: `${url}-new`, strategy: 'mobile', issueNumber: 7, issueUrl: 'https://github.com/test/psi-api/issues/7', state: 'open', openedAt: clock, closedAt: null, openScanId: istDate(clock), baseline: { score: 90, lcp: null, tbt: null, cls: null, fcp: null, speedIndex: null, verdict: 'PASS', reportId: null, days: 3 }, goodDays: 0, lastGoodScanId: null });
+    const withIssue = (await app.inject({ method: 'GET', url: '/scan' })).json();
+    expect(withIssue.results.find((row: { url: string }) => row.url === `${url}-new`)).toMatchObject({ mobile: { status: null, issue: { issueNumber: 7 } } });
     const pages = (await app.inject({ method: 'GET', url: '/scan/pages' })).json();
     expect(pages.pages.find((page: { id: string }) => page.id === id)).toMatchObject({ active: false });
     expect(pages.groupBChangedAt).not.toBeNull();

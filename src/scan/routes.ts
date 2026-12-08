@@ -83,8 +83,13 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     const items = lastRun ? (await store.items(lastRun.scanId)).filter((item) => item.kind === 'scan') : [];
     const issueOf = new Map(openIssues.map((issue) => [`${issue.url} ${issue.strategy}`, { issueNumber: issue.issueNumber, issueUrl: issue.issueUrl }]));
     const itemOf = new Map(items.map((item) => [`${item.url} ${item.strategy}`, item]));
-    // Every active page, and any page that was in the last scan.
-    const urls = new Set([...pages.filter((page) => page.active).map((page) => page.url), ...items.map((item) => item.url)]);
+    // Every active page, any page that was in the last scan, and any page with an open issue: a page
+    // turned off while its issue is open stays in view, so the issue is not forgotten.
+    const urls = new Set([
+      ...pages.filter((page) => page.active).map((page) => page.url),
+      ...items.map((item) => item.url),
+      ...openIssues.map((issue) => issue.url),
+    ]);
     const groupOf = new Map(pages.map((page) => [page.url, page.group]));
     const results = [...urls].map((url) => ({
       url,

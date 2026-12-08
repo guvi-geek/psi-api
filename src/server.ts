@@ -189,7 +189,7 @@ export interface ServerOptions {
 const DEFAULT_PUBLIC_URL = 'https://pagespeed.codingpuppet.com';
 
 /** web/out, from either src/server.ts or dist/server.js: both sit one level under the repo root. */
-const DEFAULT_WEB_DIR =path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'out');
+const DEFAULT_WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'out');
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',

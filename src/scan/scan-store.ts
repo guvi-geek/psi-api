@@ -264,6 +264,12 @@ export class ScanStore {
     );
   }
 
+  /** Adds a running scan's missing daily items, and sets its total to the full count. */
+  async addItems(scanId: string, items: ScanItem[], total: number): Promise<void> {
+    if (items.length > 0) await insertMany<ScanItem>(this.db, SCAN_COLLECTIONS.items, items);
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { total });
+  }
+
   async addItem(item: ScanItem): Promise<void> {
     await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, item);
     // A scan another worker just marked done takes the new item; a stopped day (a newer scan started) stays stopped.
