@@ -33,7 +33,7 @@ export interface ItemMetrics {
   verdict: Verdict;
 }
 
-/** What a day is compared with: the medians of the last 7 finished days, and the latest day's verdict. */
+/** What a day is compared with: the medians of the last 7 finished days, and the verdict most of those days had. */
 export interface Baseline {
   score: number;
   lcp: number | null;
@@ -41,9 +41,13 @@ export interface Baseline {
   cls: number | null;
   fcp: number | null;
   speedIndex: number | null;
-  /** The verdict of the most recent finished day: a drop is PASS turning to FAIL. */
+  /**
+   * PASS when more than half the baseline days passed, else FAIL: a drop is PASS turning to FAIL.
+   * Taken from the same days as the score, so one odd day (an unconfirmed drop, a lucky PASS)
+   * can neither hide a real drop nor make an ordinary day look like one.
+   */
   verdict: Verdict;
-  /** That day's report, linked from the issue. */
+  /** The newest baseline day's report, linked from the issue. */
   reportId: string | null;
   days: number;
 }
@@ -81,7 +85,7 @@ export function baselineOf(history: Array<ItemMetrics & { reportId?: string | nu
     cls: of('cls'),
     fcp: of('fcp'),
     speedIndex: of('speedIndex'),
-    verdict: days[0]!.verdict,
+    verdict: days.filter((day) => day.verdict === 'PASS').length > days.length / 2 ? 'PASS' : 'FAIL',
     reportId: days[0]!.reportId ?? null,
     days: days.length,
   };

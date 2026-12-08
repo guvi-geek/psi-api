@@ -39,8 +39,24 @@ describe('the baseline', () => {
     expect(baselineOf([day(90), day(80), day(70), day(60)])!.score).toBe(75);
   });
 
-  it('keeps the newest day verdict, which a drop compares against', () => {
-    expect(baselineOf([day(90, 'FAIL'), day(90), day(90)])!.verdict).toBe('FAIL');
+  it('takes the verdict most baseline days had, not the newest day alone', () => {
+    // One FAIL day among PASS days does not make the baseline FAIL.
+    expect(baselineOf([day(88, 'FAIL'), day(92), day(92)])!.verdict).toBe('PASS');
+    expect(baselineOf([day(90), day(90, 'FAIL'), day(90, 'FAIL')])!.verdict).toBe('FAIL');
+    // Exactly half is not more than half.
+    expect(baselineOf([day(90), day(90), day(90, 'FAIL'), day(90, 'FAIL')])!.verdict).toBe('FAIL');
+  });
+
+  it('still finds a drop the day after an unconfirmed FAIL day (review: hidden drop)', () => {
+    // Earlier days 92 PASS; day D was 88 FAIL but its second run failed, so no issue opened.
+    const baseline = baselineOf([day(88, 'FAIL'), ...[92, 92, 92, 92, 92, 92].map((score) => day(score))])!;
+    expect(isDrop(baseline, { score: 88, verdict: 'FAIL' })).toBe(true);
+  });
+
+  it('opens no issue for an ordinary FAIL day after one lucky PASS (review: 88 to 88)', () => {
+    const baseline = baselineOf([day(90), ...[88, 88, 88, 88, 88, 88].map((score) => day(score, 'FAIL'))])!;
+    expect(baseline.verdict).toBe('FAIL');
+    expect(isDrop(baseline, { score: 88, verdict: 'FAIL' })).toBe(false);
   });
 });
 
