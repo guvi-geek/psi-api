@@ -30,7 +30,7 @@ export const TICK_MS = 60 * 1000;
 export const LEASE_MS = 10 * 60 * 1000;
 export const MAX_TRIES = 2;
 /** How long a scan's creator has to insert its items before a tick adds any that are missing. */
-export const REPAIR_AFTER_MS = 2 * 60 * 1000;
+export const REPAIR_AFTER_MS = 10 * 60 * 1000;
 /** Confirmations are claimed after every daily item. */
 const CONFIRM_ORDER = 100_000;
 
@@ -152,12 +152,15 @@ export class DailyScan {
   /**
    * A scan created but cut off before all its items were inserted (a restart, a dropped
    * connection) would stay "running" all day with Run now refused. Once the creator has had
-   * REPAIR_AFTER_MS to finish, the tick adds the missing items (add-only) and fixes the total.
+   * REPAIR_AFTER_MS to finish, one tick (claimed on the scan document) adds the missing items
+   * (add-only) and fixes the total.
    */
   private async repairScan(run: ScanRun, now: Date): Promise<void> {
     if (now.getTime() - new Date(run.startedAt).getTime() < REPAIR_AFTER_MS) return;
     const existing = (await this.options.store.items(run.scanId)).filter((item) => item.kind === 'scan');
     if (existing.length >= run.total) return;
+    // Only one process repairs a scan, once.
+    if (!(await this.options.store.claimRepair(run.scanId, now))) return;
     const have = new Set(existing.map((item) => `${item.url} ${item.strategy}`));
     const missing = (await this.plannedItems(run.scanId, now)).filter((item) => !have.has(`${item.url} ${item.strategy}`));
     await this.options.store.addItems(run.scanId, missing, existing.length + missing.length);

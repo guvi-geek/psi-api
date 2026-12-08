@@ -183,10 +183,11 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await store.finishRunIfDone(scanId, clock);
     expect(await store.run(scanId)).toMatchObject({ status: 'running' });
 
-    // The creator never came back: a tick after 2 minutes adds the planned items, and the scan can finish.
+    // The creator never came back: after 10 minutes one tick adds the planned items, and the scan can finish.
     const scan = scanWith(null);
-    clock = new Date(clock.getTime() + 3 * 60 * 1000);
-    await scan.tick();
+    clock = new Date(clock.getTime() + 11 * 60 * 1000);
+    // Two processes tick at once: only one of them repairs.
+    await Promise.all([scan.tick(), scanWith(null).tick()]);
     const items = await store.items(scanId);
     expect(items.map((item) => `${item.strategy} ${item.status}`)).toEqual(['mobile queued']);
     expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1 });

@@ -264,6 +264,15 @@ export class ScanStore {
     );
   }
 
+  /**
+   * Claims a scan's one repair: true for the single caller that may add its missing items,
+   * so two processes never add the same items twice.
+   */
+  async claimRepair(scanId: string, now: Date): Promise<boolean> {
+    const result = await update<ScanRun & { repairedAt: Date }>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running', repairedAt: { $exists: false } }, { repairedAt: now });
+    return result.matchedCount === 1;
+  }
+
   /** Adds a running scan's missing daily items, and sets its total to the full count. */
   async addItems(scanId: string, items: ScanItem[], total: number): Promise<void> {
     if (items.length > 0) await insertMany<ScanItem>(this.db, SCAN_COLLECTIONS.items, items);
