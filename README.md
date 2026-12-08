@@ -17,18 +17,19 @@ The CLI, the web UI and the HTTP API share the same code. The CLI keeps its repo
 
 1. [Setup](#setup): install, API key, environment
 2. [Quick start](#quick-start): the commands you will use most
-3. [Web UI](#web-ui)
-4. [Measure a page](#measure-a-page): what a report looks like
-5. [CLI](#cli): every option, [reading the output](#reading-the-output), [listing and comparing reports](#listing-and-comparing-reports), [`--reanalyze`](#--reanalyze-rebuilding-stored-reports-for-free), [SEO and more](#seo-and-more)
-6. [Aggregation](#aggregation): how runs become one report, [first-party vs third party](#first-party-vs-third-party), [insights](#insights)
-7. [Insight groups](#insight-groups)
-8. [Targets](#targets): lab targets and real-user (CrUX) targets
-9. [Storage](#storage)
-10. [HTTP server and API](#http-server-and-api)
-11. [Daily scan](#daily-scan): the daily scan of key pages and its perf issues
-12. [Development](#development)
-13. [Troubleshooting](#troubleshooting)
-14. [Automation](#automation)
+3. [How it works](#how-it-works): the flow, where things live, the code map
+4. [Web UI](#web-ui)
+5. [Measure a page](#measure-a-page): what a report looks like
+6. [CLI](#cli): every option, [reading the output](#reading-the-output), [listing and comparing reports](#listing-and-comparing-reports), [`--reanalyze`](#--reanalyze-rebuilding-stored-reports-for-free), [SEO and more](#seo-and-more)
+7. [Aggregation](#aggregation): how runs become one report, [first-party vs third party](#first-party-vs-third-party), [insights](#insights)
+8. [Insight groups](#insight-groups)
+9. [Targets](#targets): lab targets and real-user (CrUX) targets
+10. [Storage](#storage)
+11. [HTTP server and API](#http-server-and-api)
+12. [Daily scan](#daily-scan): the daily scan of key pages and its perf issues
+13. [Development](#development)
+14. [Troubleshooting](#troubleshooting)
+15. [Automation](#automation)
 
 ---
 
@@ -120,6 +121,56 @@ npm run psi -- --reportId <reportId> --seo             # its SEO (or --accessibi
 
 ---
 
+## How it works
+
+```mermaid
+flowchart LR
+  CLI["CLI<br/>npm run psi"] --> R
+  UI["Web UI<br/>browser"] --> S["Server<br/>routes, jobs, cache"]
+  D["Daily scan<br/>inside the server"] --> S
+  S --> R["runReport"]
+  R --> P["PageSpeed Insights"]
+  R -- CLI --> F[("Files<br/>data/")]
+  R -- server --> M[("MongoDB<br/>PSI-API")]
+```
+
+Every measurement goes through one function, `runReport` (`src/runner.ts`), whatever started it. Only where it is saved differs: the CLI writes files, the server writes to MongoDB, and neither sees the other's reports.
+
+### One measurement
+
+1. **Check.** The page must be public `http` or `https`; a private host only warns. In the UI, **Measure** starts a background job (`POST /report` with `async`), and the run page polls `/jobs/:id`, showing each run as it lands.
+2. **PSI runs.** Each call reads all five categories (performance, accessibility, best practices, SEO, agentic browsing), so [SEO and more](#seo-and-more) costs nothing extra. The first call runs alone: a page that returns 404 or cannot be reached stops there. The rest run up to `PSI_CONCURRENCY` at a time, with retries. A repeated analysis is dropped, and at least 60% of the runs must succeed.
+3. **Aggregate.** Median, mean, mode, min and max for the score and each metric; the insights, with how much of each cost is first-party; and from the median run, the LCP element, the requests, the image checks and the other categories. See [Aggregation](#aggregation).
+4. **Grade.** The report is compared with `config/targets.json`. The verdict is FAIL when the score misses its target or more than half the targets fail. Real-user (CrUX) targets colour their panel and never count. See [Targets](#targets).
+5. **Save.** Report ids are `<time>-<strategy>-<6 hex>`, so they sort newest first and never collide. In MongoDB the runs go first, then the report, then its list entry (`summaries`), then the categories. A failed save is tried once more; after that the report is still shown, with "Measured, but … not stored", the job says `saved: false` and the CLI exits 1. When only the list entry fails, the report counts as saved and the server adds the entry within 10 minutes. See [Storage](#storage).
+
+Reading a stored report again is free: the CLI's `--reportId` views, the UI's report tabs, the report list, and `--reanalyze`, which rebuilds reports from their stored runs.
+
+### Where things live
+
+| | CLI | Server and web UI |
+| --- | --- | --- |
+| Reports | Files in `data/<host>/<reportId>/` | MongoDB `PSI-API`: `reports`, `runs`, `categories`, `summaries` |
+| List and search | `--list` | `GET /reports`, from `summaries`: 50 a page, search by address or id |
+| Rules | — | Never deletes. Indexes only from `npm run db:indexes`; the server does not start without them |
+
+The [daily scan](#daily-scan) runs inside the server: once a day it measures the key pages, compares each with its last 7 days, and opens a GitHub issue for a confirmed speed drop. Its reports are ordinary server reports.
+
+### Code map
+
+| Path | What |
+| --- | --- |
+| `src/cli.ts` | Arguments and every text and `--json` view. |
+| `src/runner.ts` | `runReport`: the PSI runs, aggregation, grading and the save. |
+| `src/aggregate.ts`, `insights.ts`, `targets.ts`, `verdict.ts` | The maths and the grading. |
+| `src/report-store.ts`, `src/db/` | One `ReportStore` interface: files for the CLI, MongoDB for the server. |
+| `src/server.ts` | Routes, jobs, the 10-minute report cache, the start-up index check and the list-entry fill. |
+| `src/scan/` | The daily scan: scheduler, worker, drop rules, GitHub issues, routes. |
+| `web/src/` | The UI: a static Next.js export served at `/`, with hash routes `#/`, `#/run/<job>`, `#/report/<id>` and `#/scan`. It imports the CLI's own helpers, so both show the same numbers. |
+| `tests/` | Vitest. PSI is a saved fixture; the MongoDB tests run against `PSI-API-test`. |
+
+---
+
 ## Web UI
 
 ```bash
@@ -128,7 +179,7 @@ npm run ui    # builds the UI, then serves it and the API at http://127.0.0.1:39
 
 A dark web UI for everything the CLI does. It is a static Next.js export in `web/`, served by the same server as the [HTTP API](#http-server-and-api), so nothing else has to run. `PORT` and `HOST` change the address.
 
-The UI keeps its reports in **MongoDB** (`MONGODB_URI`), so the whole team shares one history. The CLI keeps its own reports as files in `data/`: a report measured in the terminal is not in the UI, and a report measured in the UI is not in `data/`. Before the server first uses a database, create its indexes once with `npm run db:indexes`. Reports from before the `summaries` collection join the report list on their own: the server adds them at start.
+The UI keeps its reports in **MongoDB** (`MONGODB_URI`), so the whole team shares one history, apart from the CLI's files ([where things live](#where-things-live)). Before the server first uses a database, create its indexes once with `npm run db:indexes`.
 
 - **Header bar.** Measure a page: address, Mobile or Desktop, number of runs, the headline number (median, mean or most common) and whether to save. Measuring opens a live view where each run lands as PSI returns it. The dot on the right says whether `PSI_API_KEY` is set.
 - **Sidebar.** Saved reports, grouped by host, newest first, with a filter. Opening one costs no quota.
@@ -908,12 +959,12 @@ CLI reports land in `data/<host>/<reportId>/`:
 ```
 data/
   www.guvi.co/
-    2026-09-29T10-30-00Z-mobile/
+    2026-09-29T10-30-00Z-mobile-3fa9c1/
       report.json     # the aggregated report (the same JSON the API returns)
       runs.json       # every normalized run, for re-analysis
 ```
 
-`<reportId>` is `<ISO timestamp>-<strategy>`, which sorts chronologically. `data/` and `.env` are gitignored.
+`<reportId>` is `<ISO timestamp>-<strategy>-<6 hex>`, which sorts chronologically; ids from before the random end still work. `data/` and `.env` are gitignored.
 
 A report measured since every run read all categories also has `categories.json` beside `report.json`: the median run's accessibility, best practices, SEO and agentic browsing ([SEO and more](#seo-and-more)). Nothing that reads `report.json` reads it.
 
@@ -1218,15 +1269,9 @@ npm run web:build       # build the web UI into web/out
 npm run web:typecheck   # tsc over the web UI
 ```
 
-The code is in three places:
+Where each part of the code is: the [code map](#code-map).
 
-| Folder | What |
-| --- | --- |
-| `src/` | The CLI (`cli.ts`), the server (`server.ts`) and everything they share: PSI calls, aggregation, targets, rendering, storage, the categories (SEO and more). |
-| `web/` | The Next.js web UI. `web/src/` holds its views and the small helpers that turn API answers into what the page shows; it imports the CLI's own formatting from `src/` rather than redoing it. |
-| `tests/` | Vitest tests for both, including tests that the page and the CLI agree. |
-
-Tests use saved PSI fixtures in `tests/fixtures/` (performance only, SEO only, and every category) and a mocked `fetch`; **no test calls PSI.** The one exception to staying offline is `tests/mongo-store.test.ts`, which runs against the dev MongoDB (in the `PSI-API-test` database) when `MONGODB_URI` is set and is skipped otherwise. Retry and backoff behaviour is verified by injecting the fetch, sleep and random functions.
+Tests use saved PSI fixtures in `tests/fixtures/` (performance only, SEO only, and every category) and a mocked `fetch`; **no test calls PSI.** The exceptions to staying offline are `tests/mongo-store.test.ts` and `tests/scan.test.ts`, which run against the dev MongoDB (in the `PSI-API-test` database) when `MONGODB_URI` is set and are skipped otherwise. Retry and backoff behaviour is verified by injecting the fetch, sleep and random functions.
 
 To regenerate the fixture: `node scripts/make-fixture.js`.
 
