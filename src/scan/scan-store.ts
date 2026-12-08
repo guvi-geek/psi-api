@@ -118,6 +118,8 @@ export interface PerfIssue {
   baseline: Baseline;
   goodDays: number;
   lastGoodScanId: string | null;
+  /** Set once the recovery comment is posted, so a failed close does not post it twice. */
+  recoveryCommented?: boolean;
 }
 
 /** The MongoDB side of the daily scan, in the server's database. */
@@ -132,14 +134,9 @@ export class ScanStore {
   }
 
   async saveSettings(change: Partial<Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies'>>, by: string, now: Date) {
-    const current = await this.settings();
-    await update<ScanSettings>(
-      this.db,
-      SCAN_COLLECTIONS.settings,
-      { name: 'daily' },
-      { ...current, ...change, name: 'daily', updatedAt: now, updatedBy: by },
-      { upsert: true },
-    );
+    // Only the fields sent are written: two people changing different settings keep both changes.
+    // A field never written reads as its default (settings()).
+    await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: 'daily' }, { ...change, updatedAt: now, updatedBy: by }, { upsert: true });
     return this.settings();
   }
 
@@ -149,14 +146,20 @@ export class ScanStore {
 
   /** Adds a page; false when its address is already in the list. */
   async addPage(url: string, group: PageGroup, by: string, now: Date): Promise<boolean> {
-    const result = await atomicUpsert<ScanPage>(this.db, SCAN_COLLECTIONS.pages, { url }, {
-      group,
-      active: true,
-      addedAt: now,
-      updatedAt: now,
-      updatedBy: by,
-    });
-    return result.upsertedCount === 1;
+    try {
+      const result = await atomicUpsert<ScanPage>(this.db, SCAN_COLLECTIONS.pages, { url }, {
+        group,
+        active: true,
+        addedAt: now,
+        updatedAt: now,
+        updatedBy: by,
+      });
+      return result.upsertedCount === 1;
+    } catch (error) {
+      // Two adds of the same page at once: the unique index lets one in, and the other is "already listed".
+      if ((error as { code?: unknown } | null)?.code === 11000) return false;
+      throw error;
+    }
   }
 
   /** Changes a page's group or turns it on or off; null when there is no such page. */
@@ -232,6 +235,11 @@ export class ScanStore {
     await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { ...expired, tries: { $lt: maxTries } }, { status: 'queued', leaseOwner: null, leaseUntil: null }, { multi: true });
   }
 
+  /** Extends this owner's lease while its item is still being measured. */
+  async renewLease(item: ScanItem, owner: string, now: Date, leaseMs: number): Promise<void> {
+    await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { _id: item._id, status: 'running', leaseOwner: owner }, { leaseUntil: new Date(now.getTime() + leaseMs) });
+  }
+
   /** Writes an item's result while this owner still holds its lease; false when the lease was lost. */
   async finishItem(item: ScanItem, owner: string, fields: Partial<ScanItem>): Promise<boolean> {
     const result = await update<ScanItem>(
@@ -255,7 +263,8 @@ export class ScanStore {
 
   async addItem(item: ScanItem): Promise<void> {
     await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, item);
-    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId }, { status: 'running', finishedAt: null });
+    // A scan another worker just marked done takes the new item; a stopped day (a newer scan started) stays stopped.
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId, status: 'done' }, { status: 'running', finishedAt: null });
   }
 
   async updateItems(filter: Partial<ScanItem>, fields: Partial<ScanItem>): Promise<void> {
@@ -276,15 +285,24 @@ export class ScanStore {
     );
   }
 
-  /** Marks the scan done once no item is queued or running, with its counts. */
+  /**
+   * Marks the scan done once all its daily items exist and none is queued or running.
+   * `done` and `failed` count daily items only; confirmations are extra runs.
+   */
   async finishRunIfDone(scanId: string, now: Date): Promise<void> {
-    const open = await count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: { $in: ['queued', 'running'] } });
-    if (open > 0) return;
+    const run = await this.run(scanId);
+    if (!run || run.status !== 'running') return;
+    const openItems = () => count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: { $in: ['queued', 'running'] } });
+    if ((await openItems()) > 0) return;
+    // The scan is created before its items are inserted: until they are all there it is not done.
+    if ((await count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan' })) < run.total) return;
     const [done, failed] = await Promise.all([
-      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'done' }),
-      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'failed' }),
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: 'done' }),
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: 'failed' }),
     ]);
     await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running' }, { status: 'done', finishedAt: now, done, failed });
+    // A confirmation queued while this ran keeps the scan going.
+    if ((await openItems()) > 0) await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'done' }, { status: 'running', finishedAt: null });
   }
 
   openIssue(url: string, strategy: Strategy): Promise<PerfIssue | null> {

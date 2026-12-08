@@ -76,26 +76,36 @@ export function ScanView() {
   const scan = useApi<ScanState>('/scan', version);
   const pages = useApi<{ pages: Page[]; groupBChangedAt: string | null }>('/scan/pages', version);
   const [actionError, setActionError] = useState<string | null>(null);
+  // The last good answer stays on screen when one refresh fails (a dropped tunnel, say).
+  const [last, setLast] = useState<ScanState | undefined>(undefined);
+  useEffect(() => {
+    if (scan.data) setLast(scan.data);
+  }, [scan.data]);
+  const data = scan.data ?? last;
 
   // A scan in progress fills in row by row: read it again every 20 seconds.
-  const running = scan.data?.lastRun?.status === 'running';
+  const running = data?.lastRun?.status === 'running';
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => setVersion((value) => value + 1), REFRESH_MS);
     return () => clearInterval(timer);
   }, [running]);
 
-  async function act(request: () => Promise<unknown>) {
+  /** True when the request succeeded. */
+  async function act(request: () => Promise<unknown>): Promise<boolean> {
     setActionError(null);
+    let ok = true;
     try {
       await request();
     } catch (error) {
+      ok = false;
       setActionError(error instanceof ApiError ? error.message : String(error));
     }
     refresh();
+    return ok;
   }
 
-  if (scan.error) {
+  if (scan.error && !data) {
     return (
       <section className="page">
         <h1 className="page-title">Daily scan</h1>
@@ -103,8 +113,6 @@ export function ScanView() {
       </section>
     );
   }
-  const data = scan.data;
-
   return (
     <section className="page page-wide scan">
       <h1 className="page-title">Daily scan</h1>
@@ -113,6 +121,7 @@ export function ScanView() {
         score 10 or more points under the median of the last 7 days. A second run the same day confirms it before an issue opens.
       </p>
       {actionError && <p className="alert alert-bad">{actionError}</p>}
+      {scan.error && data && <p className="alert alert-warn">Could not refresh: {scan.error.message}. Showing the last answer.</p>}
       {!data ? (
         <p className="muted">Loading</p>
       ) : (
@@ -133,7 +142,7 @@ export function ScanView() {
   );
 }
 
-function Settings({ data, onSave }: { data: ScanState; onSave: (body: Partial<ScanState['settings']>) => Promise<void> }) {
+function Settings({ data, onSave }: { data: ScanState; onSave: (body: Partial<ScanState['settings']>) => Promise<boolean> }) {
   const { settings } = data;
   const [timeIst, setTimeIst] = useState(settings.timeIst);
   useEffect(() => setTimeIst(settings.timeIst), [settings.timeIst]);
@@ -170,8 +179,14 @@ function Settings({ data, onSave }: { data: ScanState; onSave: (body: Partial<Sc
         </form>
         <div className="scan-strategies" role="group" aria-label="Strategies">
           {(['mobile', 'desktop'] as const).map((strategy) => (
-            <label key={strategy} className="check">
-              <input type="checkbox" checked={settings.strategies.includes(strategy)} onChange={() => toggleStrategy(strategy)} />
+            <label key={strategy} className="check" title={settings.strategies.length === 1 && settings.strategies.includes(strategy) ? 'At least one strategy is scanned.' : undefined}>
+              <input
+                type="checkbox"
+                checked={settings.strategies.includes(strategy)}
+                // The last strategy cannot be turned off: turn the scan off instead.
+                disabled={settings.strategies.length === 1 && settings.strategies.includes(strategy)}
+                onChange={() => toggleStrategy(strategy)}
+              />
               <span>{strategy}</span>
             </label>
           ))}
@@ -185,7 +200,7 @@ function Settings({ data, onSave }: { data: ScanState; onSave: (body: Partial<Sc
   );
 }
 
-function LastScan({ data, onRun }: { data: ScanState; onRun: () => Promise<void> }) {
+function LastScan({ data, onRun }: { data: ScanState; onRun: () => Promise<boolean> }) {
   const run = data.lastRun;
   const cells = data.results.flatMap((row) => [row.mobile, row.desktop]).filter((cell): cell is Cell => cell !== null && cell.status !== null);
   const count = (status: Cell['status']) => cells.filter((cell) => cell.status === status).length;
@@ -306,11 +321,19 @@ function ResultCell({ cell }: { cell: Cell | null }) {
       </div>
       <div className="scan-links">
         {cell.reportId && <a href={href.report(cell.reportId)}>Report</a>}
-        {cell.drop && <span className="text-bad">{cell.confirmed === true ? 'Drop confirmed' : cell.confirmed === false ? 'Drop not confirmed' : 'Drop, confirming'}</span>}
+        {cell.drop && <span className="text-bad">{dropLabel(cell)}</span>}
         {issue}
       </div>
     </div>
   );
+}
+
+/** What a drop means for this cell: with an issue open, each failing day is compared with the issue's baseline. */
+function dropLabel(cell: Cell): string {
+  if (cell.issue) return 'Still under the issue baseline';
+  if (cell.confirmed === true) return 'Drop confirmed';
+  if (cell.confirmed === false) return 'Drop not confirmed';
+  return 'Drop, second run pending';
 }
 
 function Pages({
@@ -319,8 +342,8 @@ function Pages({
   onChange,
 }: {
   data: { pages: Page[]; groupBChangedAt: string | null } | undefined;
-  onAdd: (url: string, group: 'A' | 'B') => Promise<void>;
-  onChange: (id: string, change: { group?: 'A' | 'B'; active?: boolean }) => Promise<void>;
+  onAdd: (url: string, group: 'A' | 'B') => Promise<boolean>;
+  onChange: (id: string, change: { group?: 'A' | 'B'; active?: boolean }) => Promise<boolean>;
 }) {
   const [url, setUrl] = useState('');
   const [group, setGroup] = useState<'A' | 'B'>('B');
@@ -332,7 +355,8 @@ function Pages({
         onSubmit={(event: FormEvent) => {
           event.preventDefault();
           if (!url.trim()) return;
-          void onAdd(url.trim(), group).then(() => setUrl(''));
+          // Keep the address after a refusal (already listed, not measurable), so it can be fixed.
+          void onAdd(url.trim(), group).then((ok) => ok && setUrl(''));
         }}
       >
         <input className="input" type="url" placeholder="https://www.guvi.in/mlp/…" aria-label="Page to add" value={url} onChange={(event) => setUrl(event.target.value)} required />
@@ -374,7 +398,13 @@ function Pages({
                     </select>
                   </td>
                   <td>
-                    <button className="button button-quiet" type="button" onClick={() => void onChange(page.id, { active: !page.active })}>
+                    <button
+                      className="button button-quiet"
+                      type="button"
+                      aria-pressed={page.active}
+                      aria-label={`${page.active ? 'Turn off' : 'Turn on'} ${pathOf(page.url)}`}
+                      onClick={() => void onChange(page.id, { active: !page.active })}
+                    >
                       {page.active ? 'On: turn off' : 'Off: turn on'}
                     </button>
                   </td>

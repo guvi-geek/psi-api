@@ -19,7 +19,8 @@ const settingsBody = z
       .optional(),
     strategies: z.array(z.enum(['mobile', 'desktop'])).min(1).max(2).optional(),
   })
-  .strict();
+  .strict()
+  .refine((body) => Object.keys(body).length > 0, 'send enabled, timeIst or strategies');
 
 const pageBody = z.object({ url: z.string().min(1).max(2000), group: z.enum(['A', 'B']) }).strict();
 const pagePatch = z

@@ -185,11 +185,11 @@ export interface ServerOptions {
   scanOffReason?: string;
 }
 
-/** web/out, from either src/server.ts or dist/server.js: both sit one level under the repo root. */
 /** The live UI, for report links in perf issues; PSI_PUBLIC_URL overrides it. */
 const DEFAULT_PUBLIC_URL = 'https://pagespeed.codingpuppet.com';
 
-const DEFAULT_WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'out');
+/** web/out, from either src/server.ts or dist/server.js: both sit one level under the repo root. */
+const DEFAULT_WEB_DIR =path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'out');
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -694,12 +694,13 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
     .then((scanOff) => {
       const store = new MongoStore();
       const scanOffReason = scanOff ?? undefined;
-      let issues: ReturnType<typeof issueClientFromEnv>;
+      // A bad GITHUB_ISSUES_REPO turns only the issue flow off; reports and the UI keep working.
+      let issues: ReturnType<typeof issueClientFromEnv> = null;
+      let issuesError: string | null = null;
       try {
         issues = issueClientFromEnv();
       } catch (error) {
-        console.error(`psi-api: ${error instanceof Error ? error.message : String(error)}`);
-        process.exit(1);
+        issuesError = error instanceof Error ? error.message : String(error);
       }
       const scan = scanOff
         ? null
@@ -743,7 +744,8 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
           setInterval(() => void sync(), SUMMARY_SYNC_MS).unref();
           // The daily scan (#20): a tick a minute, next to the summary sync.
           if (scan) {
-            if (!issues) app.log.warn('the perf issue flow is off: GITHUB_ISSUES_TOKEN is not set. Drops still show in the Daily scan view.');
+            if (issuesError) app.log.warn(`the perf issue flow is off: ${issuesError}. Drops still show in the Daily scan view.`);
+            else if (!issues) app.log.warn('the perf issue flow is off: GITHUB_ISSUES_TOKEN is not set. Drops still show in the Daily scan view.');
             scan.start();
           } else if (scanOff) {
             app.log.warn(scanOff);

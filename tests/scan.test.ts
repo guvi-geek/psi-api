@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { closeMongo, connectMongo, update } from '../src/db/mongo.js';
+import { atomicUpsert, closeMongo, connectMongo, update } from '../src/db/mongo.js';
 import { FileStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, type MeasureResult } from '../src/scan/daily-scan.js';
@@ -74,8 +74,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
   const logs: string[] = [];
   const log = { info: (message: string) => logs.push(message), warn: (message: string) => logs.push(message) };
 
-  const scanWith = (issues: IssueClient | null, owner?: string) =>
-    new DailyScan({ store, reports: new FileStore(dir), issues, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {}, owner });
+  /** A scan whose worker never starts by itself: each test claims or drains on purpose, so nothing races it. */
+  const scanWith = (issues: IssueClient | null, owner?: string) => {
+    const scan = new DailyScan({ store, reports: new FileStore(dir), issues, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {}, owner });
+    scan.wake = () => undefined;
+    return scan;
+  };
 
   /** Only this test's page is on, on mobile only. */
   async function onlyPage(name: string): Promise<string> {
@@ -170,6 +174,15 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 0, failed: 1 });
   });
 
+  it('does not finish a scan before all its items exist', async () => {
+    await onlyPage('guard');
+    const scanId = istDate(clock);
+    // The window between creating the scan and inserting its items: another worker finds nothing open.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'running', trigger: 'manual', startedBy: 'test', startedAt: clock, finishedAt: null, total: 2, done: 0, failed: 0 });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'running' });
+  });
+
   it('measures an item with one runReport, saves its report, and finishes the scan', async () => {
     const url = await onlyPage('measure');
     const scan = scanWith(null, `measure-${tag}`);
@@ -256,6 +269,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(settings.json()).toMatchObject({ timeIst: '06:30', strategies: ['mobile'], updatedBy: 'seo@guvi.in' });
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { timeIst: '25:00' } })).statusCode).toBe(400);
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { strategies: [] } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: {} })).statusCode).toBe(400);
     expect((await app.inject({ method: 'PUT', url: '/scan/settings', payload: 'enabled=true', headers: { 'content-type': 'text/plain' } })).statusCode).toBe(415);
 
     // Run now: once a day.

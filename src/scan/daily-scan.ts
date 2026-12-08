@@ -175,14 +175,28 @@ export class DailyScan {
 
   private async work(item: ScanItem): Promise<void> {
     let measured: MeasureResult;
+    // A slow PSI day can run past the lease: renew it while this worker is still measuring.
+    const renew = setInterval(
+      () => void this.options.store.renewLease(item, this.owner, this.now(), LEASE_MS).catch(() => undefined),
+      LEASE_MS / 3,
+    );
+    renew.unref();
     try {
       measured = await this.measure(item);
     } catch (error) {
       this.options.log.warn(`daily scan ${item.scanId}: ${item.url} (${item.strategy}) try ${item.tries} failed: ${messageOf(error)}`);
       await this.options.store.failItem(item, this.owner, messageOf(error), MAX_TRIES, this.now());
       return;
+    } finally {
+      clearInterval(renew);
     }
     await this.record(item, measured);
+  }
+
+  private lostLease(item: ScanItem, reportId: string): void {
+    this.options.log.warn(
+      `daily scan ${item.scanId}: ${item.url} (${item.strategy}) lost its lease before it finished; its result is not recorded (report ${reportId} is saved)`,
+    );
   }
 
   /** One runReport, saved like a UI report. */
@@ -208,7 +222,10 @@ export class DailyScan {
 
     if (item.kind === 'confirm') {
       const drop = item.baseline !== null && isDrop(item.baseline, metrics);
-      if (!(await store.finishItem(item, this.owner, { ...metrics, reportId, finishedAt: now, drop, delta: delta(item, metrics), error: null }))) return;
+      if (!(await store.finishItem(item, this.owner, { ...metrics, reportId, finishedAt: now, drop, delta: delta(item, metrics), error: null }))) {
+        this.lostLease(item, reportId);
+        return;
+      }
       await store.updateItems({ scanId: item.scanId, url: item.url, strategy: item.strategy, kind: 'scan' }, { confirmed: drop });
       if (drop) await this.openIssue(item, metrics, reportId);
       return;
@@ -222,7 +239,10 @@ export class DailyScan {
     const drop = compareWith !== null && isDrop(compareWith, metrics);
     const fields: Partial<ScanItem> = { ...metrics, reportId, finishedAt: now, baseline: compareWith, drop, error: null };
     fields.delta = compareWith === null ? null : metrics.score - compareWith.score;
-    if (!(await store.finishItem(item, this.owner, fields))) return;
+    if (!(await store.finishItem(item, this.owner, fields))) {
+      this.lostLease(item, reportId);
+      return;
+    }
 
     if (open) {
       await this.trackRecovery(open, item.scanId, drop, metrics, reportId);
@@ -243,20 +263,22 @@ export class DailyScan {
       log.info(`daily scan ${item.scanId}: confirmed drop on ${label}; the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)`);
       return;
     }
-    if (!item.baseline || (await store.openIssue(item.url, item.strategy))) return;
+    const baseline = item.baseline;
+    if (!baseline || (await store.openIssue(item.url, item.strategy))) return;
     const scanItem = (await store.items(item.scanId)).find(
       (entry) => entry.kind === 'scan' && entry.url === item.url && entry.strategy === item.strategy,
     );
     // The title and table show the day's own run; the second run only confirmed it.
     const today = scanItem && scanItem.score !== undefined ? historyMetrics(scanItem) : metrics;
+    let opened: { number: number; url: string };
     try {
-      const opened = await issues.open(
-        issueTitle(item.url, item.strategy, item.baseline, today),
+      opened = await issues.open(
+        issueTitle(item.url, item.strategy, baseline, today),
         issueBody({
           url: item.url,
           strategy: item.strategy,
           scanId: item.scanId,
-          baseline: item.baseline,
+          baseline,
           today,
           todayReportId: item.scanReportId ?? confirmReportId,
           confirmReportId,
@@ -264,7 +286,13 @@ export class DailyScan {
         }),
         [DROP_LABEL],
       );
-      await store.addIssue({
+    } catch (error) {
+      // The drop still shows in the UI; the next confirmed drop tries again.
+      log.warn(`daily scan ${item.scanId}: could not open the issue for ${label}: ${messageOf(error)}`);
+      return;
+    }
+    const record = () =>
+      store.addIssue({
         url: item.url,
         strategy: item.strategy,
         issueNumber: opened.number,
@@ -273,14 +301,16 @@ export class DailyScan {
         openedAt: this.now(),
         closedAt: null,
         openScanId: item.scanId,
-        baseline: item.baseline,
+        baseline,
         goodDays: 0,
         lastGoodScanId: null,
       });
+    try {
+      // The issue exists on GitHub now: a lost record would let the next drop open a second one.
+      await record().catch(() => record());
       log.info(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label}`);
     } catch (error) {
-      // The drop still shows in the UI; the next confirmed drop tries again.
-      log.warn(`daily scan ${item.scanId}: could not open the issue for ${label}: ${messageOf(error)}`);
+      log.warn(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label} but could not record it (${messageOf(error)}); close any duplicate by hand`);
     }
   }
 
@@ -306,7 +336,10 @@ export class DailyScan {
       return;
     }
     try {
-      await issues.comment(open.issueNumber, recoveryComment(open.baseline, metrics, scanId, reportLink(this.options.publicUrl, reportId)));
+      if (!open.recoveryCommented) {
+        await issues.comment(open.issueNumber, recoveryComment(open.baseline, metrics, scanId, reportLink(this.options.publicUrl, reportId)));
+        await store.updateIssue(open, { recoveryCommented: true });
+      }
       await issues.close(open.issueNumber);
       await store.updateIssue(open, { state: 'closed', closedAt: this.now() });
       log.info(`daily scan ${scanId}: closed issue #${open.issueNumber}, ${open.url} (${open.strategy}) is back at its baseline`);
