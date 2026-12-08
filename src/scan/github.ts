@@ -10,6 +10,8 @@ export interface IssueClient {
   open(title: string, body: string, labels: string[]): Promise<{ number: number; url: string }>;
   comment(number: number, body: string): Promise<void>;
   close(number: number): Promise<void>;
+  /** The issue's state on GitHub, to notice one closed by hand. Optional: test clients may leave it out. */
+  state?(number: number): Promise<'open' | 'closed'>;
 }
 
 export const DEFAULT_ISSUES_REPO = 'guvi-geek/psi-api';
@@ -41,7 +43,7 @@ export class GitHubIssues implements IssueClient {
         'user-agent': 'psi-api-daily-scan',
         'x-github-api-version': '2022-11-28',
       },
-      body: JSON.stringify(body),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
       // GitHub's message only: never the request, which carries the token.
@@ -67,6 +69,10 @@ export class GitHubIssues implements IssueClient {
 
   async comment(number: number, body: string) {
     await this.call('POST', `/issues/${number}/comments`, { body });
+  }
+
+  async state(number: number) {
+    return (await this.call<{ state: 'open' | 'closed' }>('GET', `/issues/${number}`, undefined)).state;
   }
 
   async close(number: number) {

@@ -319,7 +319,12 @@ export class DailyScan {
       return;
     }
 
-    const open = await store.openIssue(item.url, item.strategy);
+    let open = await store.openIssue(item.url, item.strategy);
+    if (open && (await this.closedOnGitHub(open))) {
+      await store.updateIssue(open, { state: 'closed', closedAt: now });
+      this.options.log.info(`daily scan ${item.scanId}: issue #${open.issueNumber} for ${item.url} (${item.strategy}) was closed on GitHub; it no longer holds the page`);
+      open = null;
+    }
     const history = await store.history(item.url, item.strategy, item.scanId, BASELINE_DAYS);
     const baseline = baselineOf(history.map(historyMetrics)) ?? null;
     // With an issue open, the day is compared with the baseline frozen when it opened.
@@ -405,6 +410,17 @@ export class DailyScan {
     }
   }
 
+  /** True only when GitHub says the issue is closed. Any doubt (no client, an error) keeps it open, as before. */
+  private async closedOnGitHub(open: { issueNumber: number }): Promise<boolean> {
+    const { issues } = this.options;
+    if (!issues?.state) return false;
+    try {
+      return (await issues.state(open.issueNumber)) === 'closed';
+    } catch {
+      return false;
+    }
+  }
+
   /** Counts good days against the frozen baseline; RECOVERY_DAYS in a row closes the issue. */
   private async trackRecovery(
     open: NonNullable<Awaited<ReturnType<ScanStore['openIssue']>>>,
@@ -417,7 +433,7 @@ export class DailyScan {
     // An older day's result arriving late (scans overlapping at midnight) does not move the count either way.
     if (open.lastGoodScanId !== null && scanId < open.lastGoodScanId) return;
     if (!recovered) {
-      if (open.goodDays !== 0) await store.updateIssue(open, { goodDays: 0 });
+      if (open.goodDays !== 0 || open.recoveryCommented) await store.updateIssue(open, { goodDays: 0, recoveryCommented: false });
       return;
     }
     // The same day again, or an older day's result arriving late: it does not move the count.

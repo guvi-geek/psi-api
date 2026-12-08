@@ -555,6 +555,31 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.run(scanId)).toMatchObject({ status: 'stopped' });
   });
 
+  it('lets go of an issue closed by hand on GitHub, so a later drop opens a new one (fourth review #1)', async () => {
+    const url = await onlyPage('closed-by-hand');
+    const closedOnGitHub = new Set<number>();
+    class WithState extends FakeIssues {
+      async state(number: number) {
+        return closedOnGitHub.has(number) ? ('closed' as const) : ('open' as const);
+      }
+    }
+    const issues = new WithState();
+    const scan = scanWith(issues, `closed-by-hand-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    // Still open on GitHub: a bad day keeps the page under that issue, no new one.
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    // Someone closes #101 by hand. The next bad day closes the record and opens a new issue.
+    closedOnGitHub.add(101);
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(2);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: 102 });
+  });
+
   it('opens no issue when the second run does not show the drop', async () => {
     await onlyPage('noise');
     const issues = new FakeIssues();

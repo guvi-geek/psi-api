@@ -275,7 +275,9 @@ export class ScanStore {
       this.db,
       SCAN_COLLECTIONS.items,
       { _id: item._id, status: 'running', leaseOwner: owner },
-      { status: last ? 'failed' : 'queued', error, leaseOwner: null, leaseUntil: null, ...(last ? { finishedAt: now } : {}) },
+      // A try that failed goes behind every first try (orders under 2000) but before second runs (100,000+),
+      // so a short PSI outage does not use up both tries within seconds.
+      { status: last ? 'failed' : 'queued', error, leaseOwner: null, leaseUntil: null, ...(last ? { finishedAt: now } : { order: item.order + 50_000 }) },
     );
   }
 
