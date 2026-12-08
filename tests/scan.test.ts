@@ -1,0 +1,289 @@
+/**
+ * The daily scan on the dev MongoDB (#20), in the PSI-API-test database. Skipped
+ * when MONGODB_URI is not set. GUVI bans deletes, so nothing is cleaned up: each
+ * run uses scan days far in the future that no other run repeats, and turns off
+ * the test pages an earlier run left on (`active: false`, never deleted).
+ */
+import 'dotenv/config';
+import { randomBytes, randomInt } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { closeMongo, connectMongo, update } from '../src/db/mongo.js';
+import { FileStore } from '../src/report-store.js';
+import { buildServer } from '../src/server.js';
+import { DailyScan, LEASE_MS, type MeasureResult } from '../src/scan/daily-scan.js';
+import type { IssueClient } from '../src/scan/github.js';
+import { istDate, type ItemMetrics } from '../src/scan/rules.js';
+import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ALL = JSON.parse(readFileSync(path.join(here, 'fixtures', 'raw-all-categories-real.json'), 'utf8'));
+const hasMongo = Boolean(process.env.MONGODB_URI);
+const DAY = 24 * 60 * 60 * 1000;
+
+/** A PSI stand-in: every call answers with the real fixture, one fresh analysis each. */
+let calls = 0;
+const fetchImpl = (async () => {
+  const raw = JSON.parse(JSON.stringify(ALL));
+  raw.lighthouseResult.fetchTime = new Date(Date.UTC(2026, 0, 1) + calls++ * 1000).toISOString();
+  return new Response(JSON.stringify(raw), { status: 200, headers: { 'content-type': 'application/json' } });
+}) as typeof fetch;
+
+/** GitHub as the tests see it: every call is kept, nothing is sent. */
+class FakeIssues implements IssueClient {
+  readonly repo = 'test/psi-api';
+  opened: Array<{ title: string; body: string; labels: string[] }> = [];
+  comments: Array<{ number: number; body: string }> = [];
+  closed: number[] = [];
+  async open(title: string, body: string, labels: string[]) {
+    this.opened.push({ title, body, labels });
+    return { number: 100 + this.opened.length, url: `https://github.com/test/psi-api/issues/${100 + this.opened.length}` };
+  }
+  async comment(number: number, body: string) {
+    this.comments.push({ number, body });
+  }
+  async close(number: number) {
+    this.closed.push(number);
+  }
+}
+
+const metrics = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS'): ItemMetrics => ({
+  score,
+  scoreMin: score - 2,
+  scoreMax: score + 2,
+  lcp: 2500,
+  tbt: 150,
+  cls: 0.02,
+  fcp: 1000,
+  speedIndex: 2000,
+  verdict,
+});
+
+// Each scan day is a dozen round trips to the dev MongoDB through the tunnel: the flow test runs 7 days.
+describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_000 }, () => {
+  const store = new ScanStore();
+  let previousDb: string | undefined;
+  let dir: string;
+  // 07:30 IST on a random day between 2200 and about 2470: no other run uses it.
+  let clock: Date;
+  const tag = randomBytes(4).toString('hex');
+  const logs: string[] = [];
+  const log = { info: (message: string) => logs.push(message), warn: (message: string) => logs.push(message) };
+
+  const scanWith = (issues: IssueClient | null, owner?: string) =>
+    new DailyScan({ store, reports: new FileStore(dir), issues, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {}, owner });
+
+  /** Only this test's page is on, on mobile only. */
+  async function onlyPage(name: string): Promise<string> {
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    const url = `https://www.guvi.in/scan-test-${tag}-${name}`;
+    await store.addPage(url, 'A', 'test', clock);
+    await store.saveSettings({ enabled: false, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+    return url;
+  }
+
+  /** One scan day: start it, then give every item (and any confirmation) the scores asked for. */
+  async function scanDay(scan: DailyScan, offsetDays: number, score: number, confirmScore = score, verdict: 'PASS' | 'FAIL' = 'PASS') {
+    const start = clock;
+    clock = new Date(start.getTime() + offsetDays * DAY);
+    const { started, scanId } = await scan.runNow('test');
+    expect(started).toBe(true);
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      const result: MeasureResult = { reportId: `${item.kind}-${scanId}`, metrics: metrics(item.kind === 'confirm' ? confirmScore : score, verdict) };
+      await scan.record(item, result);
+    }
+    await store.finishRunIfDone(scanId, clock);
+    return scanId;
+  }
+
+  beforeAll(async () => {
+    previousDb = process.env.PSI_MONGO_DB;
+    process.env.PSI_MONGO_DB = 'PSI-API-test';
+    await connectMongo();
+    dir = await mkdtemp(path.join(tmpdir(), 'psi-api-scan-'));
+  });
+
+  beforeEach(() => {
+    clock = new Date(Date.UTC(2200, 0, 1, 2, 0) + randomInt(0, 100_000) * DAY);
+    logs.length = 0;
+  });
+
+  afterAll(async () => {
+    await closeMongo();
+    await rm(dir, { recursive: true, force: true });
+    if (previousDb === undefined) delete process.env.PSI_MONGO_DB;
+    else process.env.PSI_MONGO_DB = previousDb;
+  });
+
+  it('starts one scan a day when due, also after a restart or from a second process, mobile items first', async () => {
+    const url = await onlyPage('once');
+    await store.saveSettings({ enabled: true, strategies: ['mobile', 'desktop'], timeIst: '07:00' }, 'test', clock);
+    const first = scanWith(null, `a-${tag}`);
+    first.wake = () => undefined; // the tick only queues here: no PSI work
+    const second = scanWith(null, `b-${tag}`);
+    second.wake = () => undefined;
+
+    // 06:59 IST: not due yet.
+    const early = clock;
+    clock = new Date(early.getTime() - 31 * 60 * 1000);
+    await first.tick();
+    expect(await store.run(istDate(clock))).toBeNull();
+
+    clock = early;
+    await Promise.all([first.tick(), second.tick()]);
+    await first.tick(); // a restart ticks again
+    const scanId = istDate(clock);
+    const items = await store.items(scanId);
+    expect(items.map((item) => `${item.url === url ? 'page' : 'other'} ${item.strategy}`)).toEqual(['page mobile', 'page desktop']);
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', trigger: 'schedule', total: 2 });
+    // Run now on the same day starts nothing.
+    expect((await second.runNow('someone')).started).toBe(false);
+    await store.saveSettings({ enabled: false }, 'test', clock);
+  });
+
+  it('returns an expired lease to the queue, and fails the item after 2 tries', async () => {
+    await onlyPage('lease');
+    const scan = scanWith(null, `lease-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    const first = (await store.claim(scanId, 'crashed-process', clock, LEASE_MS))!;
+    expect(first.tries).toBe(1);
+    // Nobody else gets it while the lease holds.
+    expect(await store.claim(scanId, 'other', clock, LEASE_MS)).toBeNull();
+
+    clock = new Date(clock.getTime() + LEASE_MS + 1000);
+    await store.expireLeases(scanId, clock, 2);
+    const second = (await store.claim(scanId, 'crashed-again', clock, LEASE_MS))!;
+    expect(second.tries).toBe(2);
+    // The first owner's late result is not written over the second lease.
+    expect(await store.finishItem(first, 'crashed-process', { reportId: 'late' })).toBe(false);
+
+    clock = new Date(clock.getTime() + LEASE_MS + 1000);
+    await store.expireLeases(scanId, clock, 2);
+    expect((await store.items(scanId))[0]).toMatchObject({ status: 'failed', tries: 2 });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 0, failed: 1 });
+  });
+
+  it('measures an item with one runReport, saves its report, and finishes the scan', async () => {
+    const url = await onlyPage('measure');
+    const scan = scanWith(null, `measure-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    await scan.drain();
+    const [item] = await store.items(scanId);
+    expect(item).toMatchObject({ url, status: 'done', tries: 1, drop: false, baseline: null });
+    expect(item!.score).toBeGreaterThan(0);
+    expect(['PASS', 'FAIL']).toContain(item!.verdict);
+    expect(await new FileStore(dir).loadReport(item!.reportId!)).not.toBeNull();
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
+  });
+
+  it('confirms a drop with a second run, opens one issue, stays quiet on a later bad day, and closes after 2 good days', async () => {
+    const url = await onlyPage('flow');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // Days 1 to 3 build the baseline (90). No drop is checked before 3 days.
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 91);
+    await scanDay(scan, 1, 89);
+    // Day 4: 70 is 20 under the baseline; the second run (72) confirms it.
+    const dropDay = await scanDay(scan, 1, 70, 72);
+    expect(issues.opened).toHaveLength(1);
+    expect(issues.opened[0]!.title).toBe(`Speed drop: /scan-test-${tag}-flow (mobile), score 90 to 70`);
+    expect(issues.opened[0]!.labels).toEqual(['perf-drop']);
+    expect(issues.opened[0]!.body).toContain(`https://ui.test/#/report/scan-${dropDay}`);
+    expect(issues.opened[0]!.body).toContain(`https://ui.test/#/report/confirm-${dropDay}`);
+    const [dropItem] = (await store.items(dropDay)).filter((item) => item.kind === 'scan');
+    expect(dropItem).toMatchObject({ drop: true, confirmed: true, delta: -20 });
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: 101, state: 'open', goodDays: 0 });
+
+    // Day 5: still bad. No second issue, no comment.
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    expect(issues.comments).toHaveLength(0);
+
+    // Days 6 and 7: back within 10 points of the frozen baseline (90). The second good day closes it.
+    await scanDay(scan, 1, 85);
+    expect(issues.closed).toEqual([]);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(1);
+    await scanDay(scan, 1, 88);
+    expect(issues.comments.map((comment) => comment.number)).toEqual([101]);
+    expect(issues.comments[0]!.body).toContain('Back at the baseline for 2 days in a row');
+    expect(issues.closed).toEqual([101]);
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+  });
+
+  it('opens no issue when the second run does not show the drop', async () => {
+    await onlyPage('noise');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    const day = await scanDay(scan, 1, 60, 88);
+    expect(issues.opened).toEqual([]);
+    const items = await store.items(day);
+    expect(items.map((item) => item.kind)).toEqual(['scan', 'confirm']);
+    expect(items[0]).toMatchObject({ drop: true, confirmed: false });
+  });
+
+  it('keeps the drop in the results but opens nothing when the flow is off (no token)', async () => {
+    const url = await onlyPage('off');
+    const scan = scanWith(null);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    const day = await scanDay(scan, 1, 90, 90, 'FAIL');
+    expect((await store.items(day))[0]).toMatchObject({ drop: true, confirmed: true });
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+    expect(logs.some((line) => line.includes('the perf issue flow is off'))).toBe(true);
+  });
+
+  it('serves the routes: results, settings, run now once, and pages', async () => {
+    const url = await onlyPage('routes');
+    const scan = scanWith(null, `routes-${tag}`);
+    scan.wake = () => undefined;
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const json = { 'content-type': 'application/json', 'cf-access-authenticated-user-email': 'seo@guvi.in' };
+
+    const settings = await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { timeIst: '06:30', strategies: ['mobile'] } });
+    expect(settings.json()).toMatchObject({ timeIst: '06:30', strategies: ['mobile'], updatedBy: 'seo@guvi.in' });
+    expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { timeIst: '25:00' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: '/scan/settings', headers: json, payload: { strategies: [] } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: '/scan/settings', payload: 'enabled=true', headers: { 'content-type': 'text/plain' } })).statusCode).toBe(415);
+
+    // Run now: once a day.
+    expect((await app.inject({ method: 'POST', url: '/scan/run', headers: json, payload: {} })).statusCode).toBe(202);
+    const again = await app.inject({ method: 'POST', url: '/scan/run', headers: json, payload: {} });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error.code).toBe('SCAN_EXISTS');
+
+    const state = (await app.inject({ method: 'GET', url: '/scan' })).json();
+    // Other runs' pages may sit in the test database's last scan; this page is in the results.
+    expect(state.lastRun).toMatchObject({ trigger: 'manual', startedBy: 'seo@guvi.in', status: 'running' });
+    expect(state.results.find((row: { url: string }) => row.url === url)).toMatchObject({ group: 'A', mobile: { status: 'queued' } });
+    expect(state.issues).toEqual({ on: false, repo: null });
+
+    // Pages: add, refuse a duplicate and an address PSI cannot measure, change the group, turn off.
+    const added = await app.inject({ method: 'POST', url: '/scan/pages', headers: json, payload: { url: `${url}-new`, group: 'B' } });
+    expect(added.statusCode).toBe(201);
+    expect(added.json()).toMatchObject({ url: `${url}-new`, group: 'B', active: true, updatedBy: 'seo@guvi.in' });
+    expect((await app.inject({ method: 'POST', url: '/scan/pages', headers: json, payload: { url: `${url}-new`, group: 'A' } })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'POST', url: '/scan/pages', headers: json, payload: { url: 'ftp://www.guvi.in/', group: 'A' } })).statusCode).toBe(400);
+    const id = added.json().id as string;
+    const patched = await app.inject({ method: 'PATCH', url: `/scan/pages/${id}`, headers: json, payload: { group: 'A', active: false } });
+    expect(patched.json()).toMatchObject({ group: 'A', active: false });
+    expect((await app.inject({ method: 'PATCH', url: '/scan/pages/000000000000000000000000', headers: json, payload: { active: true } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'PATCH', url: `/scan/pages/${id}`, headers: json, payload: {} })).statusCode).toBe(400);
+    const pages = (await app.inject({ method: 'GET', url: '/scan/pages' })).json();
+    expect(pages.pages.find((page: { id: string }) => page.id === id)).toMatchObject({ active: false });
+    expect(pages.groupBChangedAt).not.toBeNull();
+    await app.close();
+  });
+});

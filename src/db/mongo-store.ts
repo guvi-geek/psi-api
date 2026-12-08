@@ -28,11 +28,18 @@ export const COLLECTIONS = { reports: 'reports', runs: 'runs', categories: 'cate
 /** A search may run this long; past it, the sidebar is told to narrow it (#3). */
 export const SEARCH_MAX_MS = 2000;
 
+/** One index a query relies on. `unique` defaults to true. */
+export interface IndexSpec {
+  collection: string;
+  keys: Record<string, 1 | -1>;
+  unique?: boolean;
+}
+
 /**
  * The unique indexes the UI's queries rely on. `npm run db:indexes` creates
  * them; the server only checks they are there (it never creates an index).
  */
-export const REQUIRED_INDEXES: Array<{ collection: string; keys: Record<string, 1 | -1> }> = [
+export const REQUIRED_INDEXES: IndexSpec[] = [
   { collection: COLLECTIONS.reports, keys: { reportId: 1 } },
   { collection: COLLECTIONS.runs, keys: { reportId: 1, index: 1 } },
   { collection: COLLECTIONS.categories, keys: { reportId: 1 } },
@@ -40,18 +47,24 @@ export const REQUIRED_INDEXES: Array<{ collection: string; keys: Record<string, 
 ];
 
 /** Which required indexes a database lacks, given each collection's index list. */
-export function missingIndexes(existing: Record<string, Array<{ key: Record<string, unknown>; unique?: boolean }>>): string[] {
+export function missingIndexes(
+  existing: Record<string, Array<{ key: Record<string, unknown>; unique?: boolean }>>,
+  required: IndexSpec[] = REQUIRED_INDEXES,
+): string[] {
   const same = (a: Record<string, unknown>, b: Record<string, unknown>) => JSON.stringify(a) === JSON.stringify(b);
-  return REQUIRED_INDEXES.filter(
-    (required) => !(existing[required.collection] ?? []).some((index) => index.unique === true && same(index.key, required.keys)),
-  ).map((required) => `${required.collection} ${JSON.stringify(required.keys)} (unique)`);
+  return required
+    .filter((spec) => {
+      const unique = spec.unique ?? true;
+      return !(existing[spec.collection] ?? []).some((index) => (!unique || index.unique === true) && same(index.key, spec.keys));
+    })
+    .map((spec) => `${spec.collection} ${JSON.stringify(spec.keys)}${spec.unique ?? true ? ' (unique)' : ''}`);
 }
 
 /** Read the index lists of the live database and report any required one that is missing. */
-export async function checkIndexes(): Promise<string[]> {
+export async function checkIndexes(required: IndexSpec[] = REQUIRED_INDEXES): Promise<string[]> {
   const existing: Record<string, Array<{ key: Record<string, unknown>; unique?: boolean }>> = {};
-  for (const { collection } of REQUIRED_INDEXES) existing[collection] = await indexesOf(getDBName(), collection);
-  return missingIndexes(existing);
+  for (const { collection } of required) existing[collection] ??= await indexesOf(getDBName(), collection);
+  return missingIndexes(existing, required);
 }
 
 /** Escapes text so a search for "a.b" matches a dot, not any character. */

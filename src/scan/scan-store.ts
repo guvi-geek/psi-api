@@ -1,0 +1,305 @@
+/**
+ * The daily scan's MongoDB documents (#20). One small document per item, no
+ * growing arrays. Writes are inserts, `$set` updates and upserts only: nothing
+ * is deleted, dropped or `$unset`. A page leaves the scan with `active: false`.
+ */
+import { ObjectId } from 'mongodb';
+import { atomicUpsert, claimOne, count, find, findOne, getDBName, insert, insertMany, update } from '../db/mongo.js';
+import type { IndexSpec } from '../db/mongo-store.js';
+import type { Strategy } from '../types.js';
+import type { Baseline, ItemMetrics } from './rules.js';
+
+export const SCAN_COLLECTIONS = {
+  pages: 'scanPages',
+  settings: 'scanSettings',
+  runs: 'scanRuns',
+  items: 'scanItems',
+  issues: 'perfIssues',
+} as const;
+
+/** Created by `npm run db:indexes`; without them the server starts with the daily scan off. */
+export const SCAN_INDEXES: IndexSpec[] = [
+  { collection: SCAN_COLLECTIONS.pages, keys: { url: 1 }, unique: true },
+  { collection: SCAN_COLLECTIONS.runs, keys: { scanId: 1 }, unique: true },
+  { collection: SCAN_COLLECTIONS.items, keys: { scanId: 1, status: 1 }, unique: false },
+  { collection: SCAN_COLLECTIONS.items, keys: { url: 1, strategy: 1, finishedAt: -1 }, unique: false },
+  { collection: SCAN_COLLECTIONS.issues, keys: { url: 1, strategy: 1, state: 1 }, unique: false },
+];
+
+export type PageGroup = 'A' | 'B';
+
+export interface ScanPage {
+  _id?: ObjectId;
+  url: string;
+  group: PageGroup;
+  active: boolean;
+  addedAt: Date;
+  updatedAt: Date;
+  updatedBy: string;
+}
+
+export interface ScanSettings {
+  name: 'daily';
+  enabled: boolean;
+  /** `HH:MM`, India time. */
+  timeIst: string;
+  strategies: Strategy[];
+  runs: number;
+  updatedAt: Date | null;
+  updatedBy: string | null;
+}
+
+export const DEFAULT_SETTINGS: ScanSettings = {
+  name: 'daily',
+  enabled: false,
+  timeIst: '07:00',
+  strategies: ['mobile', 'desktop'],
+  runs: 10,
+  updatedAt: null,
+  updatedBy: null,
+};
+
+export type RunStatus = 'running' | 'done' | 'stopped';
+
+export interface ScanRun {
+  scanId: string;
+  status: RunStatus;
+  trigger: 'schedule' | 'manual';
+  startedBy: string;
+  startedAt: Date;
+  finishedAt: Date | null;
+  total: number;
+  done: number;
+  failed: number;
+}
+
+export type ItemStatus = 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+
+export interface ScanItem extends Partial<ItemMetrics> {
+  _id?: ObjectId;
+  scanId: string;
+  url: string;
+  group: PageGroup;
+  strategy: Strategy;
+  /** `confirm` is the second run of a drop, the same day. */
+  kind: 'scan' | 'confirm';
+  /** Claim order: mobile items first, confirmations last. */
+  order: number;
+  status: ItemStatus;
+  tries: number;
+  leaseOwner: string | null;
+  leaseUntil: Date | null;
+  reportId: string | null;
+  error: string | null;
+  createdAt: Date;
+  startedAt: Date | null;
+  finishedAt: Date | null;
+  /** What this day was compared with; null before BASELINE_MIN_DAYS days. */
+  baseline: Baseline | null;
+  delta: number | null;
+  drop: boolean;
+  /** On a scan item: whether its second run confirmed the drop. */
+  confirmed?: boolean;
+  /** On a confirm item: the scan item's report. */
+  scanReportId?: string;
+}
+
+export interface PerfIssue {
+  _id?: ObjectId;
+  url: string;
+  strategy: Strategy;
+  issueNumber: number;
+  issueUrl: string;
+  state: 'open' | 'closed';
+  openedAt: Date;
+  closedAt: Date | null;
+  openScanId: string;
+  /** Frozen when the issue opens: failing days must not pull it down and fake a recovery. */
+  baseline: Baseline;
+  goodDays: number;
+  lastGoodScanId: string | null;
+}
+
+/** The MongoDB side of the daily scan, in the server's database. */
+export class ScanStore {
+  private get db() {
+    return getDBName();
+  }
+
+  async settings(): Promise<ScanSettings> {
+    const doc = await findOne<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: 'daily' }, { projection: { _id: 0 } });
+    return { ...DEFAULT_SETTINGS, ...(doc ?? {}) };
+  }
+
+  async saveSettings(change: Partial<Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies'>>, by: string, now: Date) {
+    const current = await this.settings();
+    await update<ScanSettings>(
+      this.db,
+      SCAN_COLLECTIONS.settings,
+      { name: 'daily' },
+      { ...current, ...change, name: 'daily', updatedAt: now, updatedBy: by },
+      { upsert: true },
+    );
+    return this.settings();
+  }
+
+  pages(): Promise<ScanPage[]> {
+    return find<ScanPage>(this.db, SCAN_COLLECTIONS.pages, {}, { sort: { group: 1, url: 1 } });
+  }
+
+  /** Adds a page; false when its address is already in the list. */
+  async addPage(url: string, group: PageGroup, by: string, now: Date): Promise<boolean> {
+    const result = await atomicUpsert<ScanPage>(this.db, SCAN_COLLECTIONS.pages, { url }, {
+      group,
+      active: true,
+      addedAt: now,
+      updatedAt: now,
+      updatedBy: by,
+    });
+    return result.upsertedCount === 1;
+  }
+
+  /** Changes a page's group or turns it on or off; null when there is no such page. */
+  async updatePage(id: string, change: Partial<Pick<ScanPage, 'group' | 'active'>>, by: string, now: Date): Promise<ScanPage | null> {
+    if (!ObjectId.isValid(id)) return null;
+    const _id = new ObjectId(id);
+    const result = await update<ScanPage>(this.db, SCAN_COLLECTIONS.pages, { _id }, { ...change, updatedAt: now, updatedBy: by });
+    if (result.matchedCount === 0) return null;
+    return findOne<ScanPage>(this.db, SCAN_COLLECTIONS.pages, { _id });
+  }
+
+  run(scanId: string): Promise<ScanRun | null> {
+    return findOne<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { projection: { _id: 0 } });
+  }
+
+  /** The newest scan up to today. */
+  async latestRun(today: string): Promise<ScanRun | null> {
+    const [run] = await find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $lte: today } }, { projection: { _id: 0 }, sort: { scanId: -1 }, limit: 1 });
+    return run ?? null;
+  }
+
+  /**
+   * Starts the scan of `scanId` with these items, unless it exists. The upsert on the
+   * unique scanId makes this safe against a restart or a second process: only one
+   * caller creates the scan, and only that caller queues its items.
+   */
+  async createScan(scanId: string, items: ScanItem[], trigger: ScanRun['trigger'], by: string, now: Date): Promise<boolean> {
+    const created = await atomicUpsert<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId }, {
+      status: 'running',
+      trigger,
+      startedBy: by,
+      startedAt: now,
+      finishedAt: null,
+      total: items.length,
+      done: 0,
+      failed: 0,
+    });
+    if (created.upsertedCount !== 1) return false;
+    // An earlier day that never finished (the server was down) stops here: its leftover items are skipped.
+    await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId: { $lt: scanId }, status: 'queued' }, { status: 'skipped' }, { multi: true });
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $lt: scanId }, status: 'running' }, { status: 'stopped', finishedAt: now }, { multi: true });
+    if (items.length > 0) await insertMany<ScanItem>(this.db, SCAN_COLLECTIONS.items, items);
+    return true;
+  }
+
+  /** The scan a worker takes items from: the newest one still running, up to today. */
+  async activeScanId(today: string): Promise<string | null> {
+    const [run] = await find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { status: 'running', scanId: { $lte: today } }, { projection: { scanId: 1 }, sort: { scanId: -1 }, limit: 1 });
+    return run?.scanId ?? null;
+  }
+
+  /** Takes the next queued item of a scan with a lease, or null when none is queued. */
+  claim(scanId: string, owner: string, now: Date, leaseMs: number): Promise<ScanItem | null> {
+    return claimOne<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { scanId, status: 'queued' },
+      { set: { status: 'running', leaseOwner: owner, leaseUntil: new Date(now.getTime() + leaseMs), startedAt: now }, inc: { tries: 1 } },
+      { order: 1 },
+    );
+  }
+
+  /** Items whose lease ran out go back to the queue, or fail after `maxTries`. */
+  async expireLeases(scanId: string, now: Date, maxTries: number): Promise<void> {
+    const expired = { scanId, status: 'running' as const, leaseUntil: { $lt: now } };
+    await update<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { ...expired, tries: { $gte: maxTries } },
+      { status: 'failed', error: 'the run stopped before it finished (lease expired)', finishedAt: now, leaseOwner: null },
+      { multi: true },
+    );
+    await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { ...expired, tries: { $lt: maxTries } }, { status: 'queued', leaseOwner: null, leaseUntil: null }, { multi: true });
+  }
+
+  /** Writes an item's result while this owner still holds its lease; false when the lease was lost. */
+  async finishItem(item: ScanItem, owner: string, fields: Partial<ScanItem>): Promise<boolean> {
+    const result = await update<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { _id: item._id, status: 'running', leaseOwner: owner },
+      { ...fields, status: 'done', leaseOwner: null, leaseUntil: null },
+    );
+    return result.matchedCount === 1;
+  }
+
+  async failItem(item: ScanItem, owner: string, error: string, maxTries: number, now: Date): Promise<void> {
+    const last = item.tries >= maxTries;
+    await update<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { _id: item._id, status: 'running', leaseOwner: owner },
+      { status: last ? 'failed' : 'queued', error, leaseOwner: null, leaseUntil: null, ...(last ? { finishedAt: now } : {}) },
+    );
+  }
+
+  async addItem(item: ScanItem): Promise<void> {
+    await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, item);
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId }, { status: 'running', finishedAt: null });
+  }
+
+  async updateItems(filter: Partial<ScanItem>, fields: Partial<ScanItem>): Promise<void> {
+    await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, filter, fields, { multi: true });
+  }
+
+  items(scanId: string): Promise<ScanItem[]> {
+    return find<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId }, { sort: { order: 1 } });
+  }
+
+  /** The finished daily items of a page before `scanId`, newest first: the baseline's days. */
+  history(url: string, strategy: Strategy, scanId: string, limit: number): Promise<ScanItem[]> {
+    return find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { url, strategy, scanId: { $lt: scanId }, kind: 'scan', status: 'done' },
+      { sort: { finishedAt: -1 }, limit },
+    );
+  }
+
+  /** Marks the scan done once no item is queued or running, with its counts. */
+  async finishRunIfDone(scanId: string, now: Date): Promise<void> {
+    const open = await count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: { $in: ['queued', 'running'] } });
+    if (open > 0) return;
+    const [done, failed] = await Promise.all([
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'done' }),
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'failed' }),
+    ]);
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running' }, { status: 'done', finishedAt: now, done, failed });
+  }
+
+  openIssue(url: string, strategy: Strategy): Promise<PerfIssue | null> {
+    return findOne<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { url, strategy, state: 'open' });
+  }
+
+  openIssues(): Promise<PerfIssue[]> {
+    return find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open' }, { projection: { url: 1, strategy: 1, issueNumber: 1, issueUrl: 1 } });
+  }
+
+  async addIssue(issue: PerfIssue): Promise<void> {
+    await insert<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, issue);
+  }
+
+  async updateIssue(issue: PerfIssue, fields: Partial<PerfIssue>): Promise<void> {
+    await update<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { _id: issue._id }, fields);
+  }
+}

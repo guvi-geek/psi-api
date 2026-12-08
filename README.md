@@ -25,9 +25,10 @@ The CLI, the web UI and the HTTP API share the same code. The CLI keeps its repo
 8. [Targets](#targets): lab targets and real-user (CrUX) targets
 9. [Storage](#storage)
 10. [HTTP server and API](#http-server-and-api)
-11. [Development](#development)
-12. [Troubleshooting](#troubleshooting)
-13. [Automation](#automation)
+11. [Daily scan](#daily-scan): the daily scan of key pages and its perf issues
+12. [Development](#development)
+13. [Troubleshooting](#troubleshooting)
+14. [Automation](#automation)
 
 ---
 
@@ -1146,6 +1147,60 @@ curl http://127.0.0.1:3939/targets
 curl http://127.0.0.1:3939/health
 # {"status":"ok","uptimeSeconds":42,"apiKeyConfigured":true,"cacheEntries":0,"activeJobs":0}
 ```
+
+---
+
+## Daily scan
+
+The server scans the key marketing pages once a day, mobile first, then desktop, and opens a GitHub issue for perf ops when a speed drop is confirmed (#20). It replaces the PR gate. The **Daily scan** view, linked at the top of the sidebar, shows the results and has the on/off switch.
+
+**How a day runs**
+
+- A tick once a minute: when the switch is on, the time in India is past the scan time (default 07:00 IST) and today has no scan, it starts one. The scan's id is the IST date, created with an upsert on a unique index, so a restart or a second server never starts a second scan that day. **Run now** starts today's scan, but only if none ran today.
+- Each active page and strategy is one item in a queue. One worker per server takes one item at a time with a 10-minute lease; an expired lease goes back to the queue, and an item gets at most 2 tries. Each item is one 10-run measurement (median), saved like a UI report, so it opens in the UI and shows in the report list. One item takes 1–3 minutes; 19 pages on both strategies is 380 PSI calls a day.
+
+**Drops and issues**
+
+- The baseline for a page and strategy is the median score of its last 7 finished days before today. Drops are checked once it has 3.
+- A drop is the verdict going from PASS to FAIL, or the score 10 or more points under the baseline. A second run of that item the same day confirms it: single runs of campaign pages move by up to 37 points.
+- A confirmed drop opens one issue in `GITHUB_ISSUES_REPO` with the label `perf-drop`: `Speed drop: <path> (<strategy>), score <baseline> to <today>`, with a table of today against the baseline (score, LCP, TBT, CLS, FCP, Speed Index) and links to the reports. There is one open issue per page and strategy; a later failing day adds no comment.
+- While an issue is open, each day is compared with the baseline frozen when it opened, so failing days cannot pull the baseline down and fake a recovery. After 2 days in a row back at it, the server comments with the numbers and closes the issue.
+- Without `GITHUB_ISSUES_TOKEN` the issue flow is off: the scan runs and the view shows drops, and the log says the flow is off. If GitHub refuses the `perf-drop` label, the issue opens without it; create the label once in the repository.
+
+**Pages**
+
+`npm run db:seed-scan-pages` adds the 19 pages (13 in Group A, stable; 6 in Group B, campaigns). It only adds, so it is safe to run again. In the view you add a page, set its group and turn a page off; a page is never deleted. Each month SEO replaces Group B there; the view shows the date of the last Group B change. Changes record who made them from Cloudflare Access's `Cf-Access-Authenticated-User-Email` header (`local` without it).
+
+**Storage** (in the server's database; nothing is deleted, dropped or `$unset`, and there is no TTL index)
+
+| Collection | One document per |
+| --- | --- |
+| `scanPages` | page: `url` (unique), `group`, `active`, `addedAt`, `updatedAt`, `updatedBy` |
+| `scanSettings` | the settings, `daily`: `enabled` (default off), `timeIst`, `strategies`, `runs`, `updatedAt`, `updatedBy` |
+| `scanRuns` | scan day: `scanId` (unique IST date), status, start, end, counts |
+| `scanItems` | page and strategy in a scan, and each confirming run: the queue fields, the report id, score with its lowest and highest run, LCP, TBT, CLS, FCP, Speed Index, verdict, baseline and drop |
+| `perfIssues` | open or closed drop issue: page, strategy, issue number, state, the frozen baseline |
+
+`npm run db:indexes` creates their indexes. Without them the server still starts, with the daily scan off and a log line saying so; the `/scan` routes then answer 503.
+
+**Deploy**
+
+1. `npm run db:indexes`, then `npm run db:seed-scan-pages`.
+2. Set `GITHUB_ISSUES_TOKEN` (a fine-grained token for this repository only, Issues read and write) and `GITHUB_ISSUES_REPO`. `PSI_PUBLIC_URL` sets the UI address in issue links; it defaults to the live host.
+3. Restart the server, turn the switch on in the view and press **Run now**.
+
+**Routes**
+
+| Route | |
+| --- | --- |
+| `GET /scan` | Settings, whether the issue flow is on, the last scan, and one row per page with its mobile and desktop results and open issue. |
+| `PUT /scan/settings` | `{ "enabled"?, "timeIst"?: "HH:MM", "strategies"?: ["mobile","desktop"] }`. |
+| `POST /scan/run` | Run now: 202, or 409 `SCAN_EXISTS` when today's scan already ran. |
+| `GET /scan/pages` | Every page, on or off, and `groupBChangedAt`. |
+| `POST /scan/pages` | `{ "url", "group": "A" \| "B" }`: 201, 409 when listed, 400 for an address PSI cannot measure. |
+| `PATCH /scan/pages/:id` | `{ "group"?, "active"? }`: 404 for an unknown page. |
+
+Writes take JSON bodies only (415 otherwise), like `POST /reanalyze`.
 
 ---
 

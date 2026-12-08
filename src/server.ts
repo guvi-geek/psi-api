@@ -31,6 +31,10 @@ import { checkIndexes, fillMissingSummaries, MongoStore, SUMMARY_SYNC_MS } from 
 import { diffReanalyzed, reanalyze, type ReanalyzeDelta } from './reanalyze.js';
 import { loadTargets } from './targets.js';
 import { assessMeasurement } from './validity.js';
+import { DailyScan } from './scan/daily-scan.js';
+import { issueClientFromEnv } from './scan/github.js';
+import { registerScanRoutes } from './scan/routes.js';
+import { SCAN_INDEXES, ScanStore } from './scan/scan-store.js';
 
 loadEnv();
 
@@ -176,9 +180,15 @@ export interface ServerOptions {
   sleepImpl?: (ms: number) => Promise<void>;
   /** Built web UI to serve at `/`. Defaults to web/out (the Next.js export); skipped when it has not been built. */
   webDir?: string;
+  /** The daily scan (#20). Without it, the /scan routes answer 503 with `scanOffReason`. */
+  scan?: DailyScan | null;
+  scanOffReason?: string;
 }
 
 /** web/out, from either src/server.ts or dist/server.js: both sit one level under the repo root. */
+/** The live UI, for report links in perf issues; PSI_PUBLIC_URL overrides it. */
+const DEFAULT_PUBLIC_URL = 'https://pagespeed.codingpuppet.com';
+
 const DEFAULT_WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'out');
 
 const MIME: Record<string, string> = {
@@ -620,6 +630,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // The budgets every verdict is graded against. Read-only.
   app.get('/targets', async () => loadTargets());
 
+  registerScanRoutes(app, options.scan ?? null, options.scanOffReason ?? 'The daily scan is not set up on this server.');
+
   registerWebUi(app, options.webDir ?? DEFAULT_WEB_DIR);
 
   app.get<{ Params: { jobId: string } }>('/jobs/:jobId', async (req, reply) => {
@@ -669,9 +681,36 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
         );
         process.exit(1);
       }
+      // The daily scan's indexes are new in #20: without them the server still starts, with the scan off.
+      try {
+        const scanMissing = await checkIndexes(SCAN_INDEXES);
+        return scanMissing.length === 0
+          ? null
+          : `The daily scan is off: MongoDB is missing ${scanMissing.join('; ')}. Run npm run db:indexes, then restart the server.`;
+      } catch (error) {
+        return `The daily scan is off: cannot read its MongoDB indexes: ${error instanceof Error ? error.message : String(error)}`;
+      }
     })
-    .then(() => {
-      const app = buildServer({ store: new MongoStore() });
+    .then((scanOff) => {
+      const store = new MongoStore();
+      const scanOffReason = scanOff ?? undefined;
+      let issues: ReturnType<typeof issueClientFromEnv>;
+      try {
+        issues = issueClientFromEnv();
+      } catch (error) {
+        console.error(`psi-api: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+      }
+      const scan = scanOff
+        ? null
+        : new DailyScan({
+            store: new ScanStore(),
+            reports: store,
+            issues,
+            publicUrl: process.env.PSI_PUBLIC_URL?.trim() || DEFAULT_PUBLIC_URL,
+            log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
+          });
+      const app = buildServer({ store, scan, scanOffReason });
 
       if (!process.env.PSI_API_KEY) {
         app.log.warn(
@@ -702,6 +741,13 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
           };
           void sync();
           setInterval(() => void sync(), SUMMARY_SYNC_MS).unref();
+          // The daily scan (#20): a tick a minute, next to the summary sync.
+          if (scan) {
+            if (!issues) app.log.warn('the perf issue flow is off: GITHUB_ISSUES_TOKEN is not set. Drops still show in the Daily scan view.');
+            scan.start();
+          } else if (scanOff) {
+            app.log.warn(scanOff);
+          }
           if (existsSync(path.join(DEFAULT_WEB_DIR, 'index.html'))) {
             app.log.info(`UI ready at http://${host}:${port}/`);
           }

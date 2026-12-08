@@ -8,6 +8,7 @@ export type Route =
   | { name: 'home' }
   | { name: 'report'; reportId: string; params: URLSearchParams }
   | { name: 'run'; jobId: string }
+  | { name: 'scan' }
   | { name: 'missing'; path: string };
 
 function decode(part: string): string | null {
@@ -28,6 +29,7 @@ export function parseRoute(hash: string): Route {
     const reportId = decode(parts[1]);
     return reportId ? { name: 'report', reportId, params } : { name: 'missing', path };
   }
+  if (parts[0] === 'scan' && parts.length === 1) return { name: 'scan' };
   if (parts[0] === 'run' && parts[1]) {
     const jobId = decode(parts[1]);
     return jobId ? { name: 'run', jobId } : { name: 'missing', path };
@@ -58,4 +60,5 @@ export const href = {
     return `#/report/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
   },
   run: (jobId: string) => `#/run/${encodeURIComponent(jobId)}`,
+  scan: () => '#/scan',
 };

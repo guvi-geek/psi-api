@@ -13,7 +13,7 @@
  * The dev server is MongoDB 3.6.8, so the driver is pinned to 6.9 (6.10
  * dropped 3.6). Avoid features newer servers add, such as pipeline updates.
  */
-import { MongoClient, type Document, type Filter, type FindOptions, type OptionalUnlessRequiredId } from 'mongodb';
+import { MongoClient, type Document, type Filter, type FindOptions, type OptionalUnlessRequiredId, type Sort } from 'mongodb';
 
 let client: MongoClient | null = null;
 let connecting: Promise<MongoClient> | null = null;
@@ -122,6 +122,23 @@ export async function atomicUpsert<T extends Document>(
   const change: Document = { $setOnInsert: data };
   if (Object.keys(setFields).length > 0) change.$set = setFields;
   return collection<T>(db, name).updateOne(filter, change, { upsert: true });
+}
+
+/**
+ * Take one document atomically: the first match by `sort` gets `set` (and `inc`), and is
+ * returned as it is after the change; null when nothing matches. Two callers never get
+ * the same document, so it is a queue's claim.
+ */
+export function claimOne<T extends Document>(
+  db: string,
+  name: string,
+  filter: Filter<T>,
+  change: { set: Partial<T>; inc?: Record<string, number> },
+  sort: Sort,
+) {
+  const update: Document = { $set: change.set };
+  if (change.inc) update.$inc = change.inc;
+  return collection<T>(db, name).findOneAndUpdate(filter, update, { sort, returnDocument: 'after' });
 }
 
 /** A collection's document count from its metadata: no scan, so cheap to check often. */

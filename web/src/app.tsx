@@ -6,6 +6,7 @@ import { href, useRoute, type Route } from './router';
 import { ReportView } from './report-view';
 import { RunForm } from './run-form';
 import { RunView } from './run-view';
+import { ScanView } from './scan-view';
 import { Sidebar } from './sidebar';
 import { useApi } from './use-api';
 
@@ -109,10 +110,11 @@ function Shell({ route }: { route?: Route }) {
           <HealthBadge />
         </div>
       </header>
-      <Sidebar activeId={route?.name === 'report' ? route.reportId : undefined} version={reportsVersion} />
+      <Sidebar activeId={route?.name === 'report' ? route.reportId : undefined} version={reportsVersion} scanActive={route?.name === 'scan'} />
       <main className="workspace" id="main">
         {route?.name === 'home' && <Home />}
         {route?.name === 'run' && <RunView jobId={route.jobId} onFinished={refreshReports} />}
+        {route?.name === 'scan' && <ScanView />}
         {route?.name === 'report' && (
           <ReportView key={route.reportId} reportId={route.reportId} params={route.params} />
         )}
