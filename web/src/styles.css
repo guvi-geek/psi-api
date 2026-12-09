@@ -294,9 +294,10 @@ a:hover {
   background: var(--panel-raised);
   text-decoration: none;
 }
+/* Disabled means "not now" (Run now after today's scan, Save with nothing changed); a button that is working says so with aria-busy below. */
 .button:disabled {
   opacity: 0.6;
-  cursor: progress;
+  cursor: not-allowed;
 }
 .button-primary {
   background: var(--accent);
@@ -2043,4 +2044,327 @@ a.tab:hover {
   .seo-audit-body {
     padding-left: 4px;
   }
+}
+
+/* Daily scan (#20) */
+.sidebar-nav {
+  display: block;
+  margin: 0 8px 16px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-input);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 14px;
+}
+/* Highlighted on hover, never underlined (the global a:hover rule would add one). */
+.sidebar-nav:hover {
+  text-decoration: none;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.sidebar-nav-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.scan-top {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+/* Results and Pages: the same padding as Settings and Last scan, unlike the report's edge-to-edge tables. */
+.scan .table-panel {
+  margin-bottom: 16px;
+  padding: 20px;
+}
+/* Settings panel: compact rows (a fixed name column, controls on one line), then Save. */
+.scan-settings {
+  display: grid;
+  align-content: start;
+}
+.scan-setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.scan-setting-name {
+  flex: 0 0 84px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.scan-setting-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.scan-setting-inline {
+  font-size: 13px;
+  color: var(--muted);
+}
+.scan-time-input {
+  width: 116px;
+}
+.scan-time-input[aria-invalid='true'] {
+  border-color: var(--bad);
+}
+.scan-settings-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.scan-settings-meta {
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+/* A toggle switch: a real checkbox (role="switch") with a track drawn beside it. */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.switch-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: background 0.15s;
+}
+.switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform 0.15s;
+}
+.switch input:checked + .switch-track {
+  background: var(--accent);
+}
+.switch input:checked + .switch-track::after {
+  transform: translateX(16px);
+  background: var(--accent-ink);
+}
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.switch-label {
+  min-width: 2em;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .switch-track,
+  .switch-track::after {
+    transition: none;
+  }
+}
+/* Pages panel: counts, one tab per group (its purpose, its add field, its pages). */
+.scan-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.scan-panel-count {
+  font-size: 13px;
+}
+.scan-group-tabs {
+  margin-bottom: 12px;
+}
+.scan-group-tabs .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.scan-tab-count {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.scan-group-about {
+  margin: 0 0 12px;
+}
+.scan-add {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 16px;
+  padding: 12px;
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+}
+.scan-add .note,
+.scan-add .form-error {
+  margin: 0;
+}
+.scan-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.scan-add-address {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.scan-add .input[aria-invalid='true'] {
+  border-color: var(--bad);
+}
+/* On / Off: a coloured pill per page. Green when scanned, grey when not. */
+.scan-toggle {
+  min-width: 56px;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.scan-toggle.is-on {
+  border-color: var(--good);
+  background: color-mix(in srgb, var(--good) 18%, transparent);
+  color: var(--good);
+}
+.scan-toggle.is-on:hover {
+  background: color-mix(in srgb, var(--good) 28%, transparent);
+}
+.scan-toggle.is-off:hover {
+  border-color: var(--muted);
+  color: var(--text);
+}
+.scan-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-toggle {
+    transition: none;
+  }
+}
+.scan-pages-table td {
+  vertical-align: middle;
+}
+.scan-page-off td:first-child {
+  color: var(--muted);
+}
+.scan-move {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.scan-cell {
+  display: grid;
+  gap: 2px;
+  font-size: 13px;
+}
+.scan-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.scan-table td {
+  vertical-align: top;
+}
+.scan-facts {
+  margin-bottom: 16px;
+}
+.segment:has(input:disabled) {
+  cursor: not-allowed;
+}
+.scan-tab-alert {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+/* The first line of a result: score, range, change, verdict and the Report button, spaced evenly. */
+.scan-score {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+/* .muted carries a paragraph's top margin: inside a result it would push its text below the line. */
+.scan-cell .muted {
+  margin: 0;
+}
+.scan-report-button {
+  /* Pushed to the right edge of the cell, on the same line as the score. */
+  margin-left: auto;
+  height: 24px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.scan-report-button:hover {
+  border-color: var(--accent-hover);
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--accent-hover);
+}
+.scan-report-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* Results: fixed column widths, whether or not a strategy has results. */
+.scan-table {
+  table-layout: fixed;
+  min-width: 720px;
+}
+.scan-col-page {
+  width: 30%;
+}
+.scan-col-strategy {
+  width: 35%;
+}
+.scan-table td:first-child {
+  overflow-wrap: anywhere;
+}
+/* A page path: at most two lines, then an ellipsis. The full address is in the tooltip. */
+.scan-path {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  /* Always two lines tall, so a short path's row is as tall as a long one's. */
+  line-height: 1.5;
+  min-height: 3em;
 }

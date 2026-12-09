@@ -8,9 +8,10 @@ import 'dotenv/config';
 import { MongoClient } from 'mongodb';
 import { closeMongo, connectMongo, getDBName } from '../src/db/mongo.js';
 import { REQUIRED_INDEXES } from '../src/db/mongo-store.js';
+import { SCAN_INDEXES } from '../src/scan/scan-store.js';
 
-// The same list the server checks for at start.
-const INDEXES = REQUIRED_INDEXES.map((index) => ({ ...index, unique: true }));
+// The same lists the server checks for at start: the reports' (all unique) and the daily scan's (#20).
+const INDEXES = [...REQUIRED_INDEXES, ...SCAN_INDEXES].map((index) => ({ ...index, unique: index.unique ?? true }));
 
 async function main(): Promise<void> {
   const client: MongoClient = await connectMongo();

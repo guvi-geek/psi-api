@@ -12,7 +12,7 @@ type Page = { reports: ReportRow[]; next: string | null };
  * The filter asks the server, so it finds reports that are not loaded yet.
  * Reading them costs no quota.
  */
-export function Sidebar({ activeId, version }: { activeId?: string; version: number }) {
+export function Sidebar({ activeId, version, scanActive = false }: { activeId?: string; version: number; scanActive?: boolean }) {
   const [query, setQuery] = useState('');
   const [search, setSearch] = useState('');
   // `generation` is the first-page load this list came from; its `next` cursor belongs to that load.
@@ -81,6 +81,9 @@ export function Sidebar({ activeId, version }: { activeId?: string; version: num
 
   return (
     <aside className="sidebar" aria-label="Saved reports">
+      <a className={`sidebar-nav${scanActive ? ' sidebar-nav-active' : ''}`} href={href.scan()} aria-current={scanActive ? 'page' : undefined}>
+        Daily scan
+      </a>
       <div className="sidebar-head">
         <h2 className="sidebar-title">Reports</h2>
         {list && (
