@@ -203,8 +203,9 @@ export class DailyScan {
    * pass, leaving that day unfilled: written as null, it would be "unknown" for good. One such
    * report does not hold up the rest, and the pass then fails so the next tick tries again.
    *
-   * An open issue whose baseline report gives no version takes the version of the day it opened
-   * on: its baseline was built for that day's version (see baselineOf).
+   * An open issue saved before versions were stored (no version field on its baseline) whose
+   * baseline report gives no version takes the version of the day it opened on. An issue the new
+   * code saved with a null version is never filled: its baseline mixes every version's days.
    */
   async fillVersions(): Promise<number> {
     const { store, log } = this.options;
@@ -244,9 +245,8 @@ export class DailyScan {
         filled++;
       }
     }
-    // Open issues whose baseline has no version yet (missing), or none known (null, filled before the fallback existed).
+    // Open issues whose baseline was saved before versions were stored (no version field); each is filled once.
     for (const issue of await store.issuesWithoutVersion()) {
-      const unfilled = issue.baseline.lighthouseVersion === undefined;
       let version = await versionOf(issue.baseline.reportId);
       if (version === undefined) continue;
       if (version === null) {
@@ -260,13 +260,9 @@ export class DailyScan {
         }
         version = openDay;
       }
-      if (version) {
-        await store.setIssueVersion(issue._id!, version);
-        filled++;
-      } else if (unfilled) {
-        await store.setIssueVersion(issue._id!, null);
-        filled++;
-      }
+      // Null when neither its report nor its opening day names a version: final, as for a day.
+      await store.setIssueVersion(issue._id!, version);
+      filled++;
     }
     if (filled > 0) log.info(`daily scan: filled the Lighthouse version of ${filled} saved days and issues`);
     if (unreadable > 0) {

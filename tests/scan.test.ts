@@ -680,8 +680,9 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
 
   it("fills an issue baseline whose report gives no version from the day it opened on (review 5 #2)", async () => {
     const { url, issue } = await scoreIssue('lh-fallback', new FakeIssues());
-    // As filled before the fallback existed: its baseline report was gone, so null.
-    await store.updateIssue(issue, { 'baseline.lighthouseVersion': null } as never);
+    // As saved before versions were stored: no version field on its baseline at all.
+    const { lighthouseVersion: _dropped, ...legacy } = issue.baseline;
+    await store.updateIssue(issue, { baseline: legacy as typeof issue.baseline });
     const filler = new DailyScan({
       store,
       // Every report is gone: the version can only come from the day the issue opened on.
@@ -693,6 +694,28 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     });
     await filler.fillVersions();
     expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: '13.6.0' } });
+  });
+
+  it('never writes a version on a baseline the new code saved as unknown: it mixes every version (self-review S3)', async () => {
+    const url = await onlyPage('lh-unknown-final');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // Baseline days on 13.6.0, then the drop on a day PSI named no version for: the baseline is built from
+    // days of every version and saved with lighthouseVersion null.
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    await scanDay(scan, 1, 70, 70, 'PASS', null);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: null } });
+    // A fill pass, with every report naming 13.6.0 (as the newest baseline day's would): the baseline stays unknown.
+    const filler = new DailyScan({
+      store,
+      reports: { loadReport: async () => ({ lighthouseVersion: '13.6.0' }) } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    await filler.fillVersions();
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: null } });
   });
 
   it('does not judge an issue the fill has not reached yet, so it posts no wrong comment (review 5 #1)', async () => {

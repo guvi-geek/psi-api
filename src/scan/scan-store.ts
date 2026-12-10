@@ -459,23 +459,21 @@ export class ScanStore {
   }
 
   /**
-   * Open issues whose frozen baseline has no known version: saved before versions were stored
-   * (missing), or filled as not known (null), which a later pass may still fill from the day the
-   * issue opened on. A MongoDB `null` match takes both.
+   * Open issues whose frozen baseline was saved before versions were stored: no version field at
+   * all. A baseline saved as null is final and not picked up: the new code built it for a day PSI
+   * named no version for, from days of every version, so no single version may be written on it
+   * later (that would compare its mixed-version score with one version's days).
    */
   issuesWithoutVersion(): Promise<PerfIssue[]> {
-    return find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open', 'baseline.lighthouseVersion': null } as Filter<PerfIssue>);
+    return find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open', 'baseline.lighthouseVersion': { $exists: false } } as Filter<PerfIssue>);
   }
 
-  /**
-   * Fills an open issue's baseline version. Update only, and never over a known value: a version
-   * replaces a missing or null one; null (not known) only fills a missing one.
-   */
+  /** Fills an open issue's baseline version once. Update only, never over a stored value (null included). */
   async setIssueVersion(id: ObjectId, version: string | null): Promise<void> {
     await update<PerfIssue>(
       this.db,
       SCAN_COLLECTIONS.issues,
-      { _id: id, 'baseline.lighthouseVersion': version ? null : { $exists: false } } as Filter<PerfIssue>,
+      { _id: id, 'baseline.lighthouseVersion': { $exists: false } } as Filter<PerfIssue>,
       { 'baseline.lighthouseVersion': version } as Partial<PerfIssue>,
     );
   }
