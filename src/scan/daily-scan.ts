@@ -5,6 +5,7 @@
  * like a UI report (10 runs, median), and runs the drop check and issue flow.
  */
 import { randomBytes } from 'node:crypto';
+import type { ObjectId } from 'mongodb';
 import type { ReportStore } from '../report-store.js';
 import { runReport } from '../runner.js';
 import type { AggregatedReport, Strategy } from '../types.js';
@@ -13,6 +14,8 @@ import { DROP_LABEL, type IssueClient } from './github.js';
 import {
   BASELINE_DAYS,
   baselineOf,
+  dropKind,
+  frozenBaseline,
   isDrop,
   isRecovered,
   issueBody,
@@ -22,7 +25,12 @@ import {
   previousDay,
   RECOVERY_DAYS,
   recoveryComment,
+  recoveryCommentByVerdict,
+  recoveryCommentWithoutTable,
   reportLink,
+  sameVersion,
+  scoreComparable,
+  versionChangeComment,
   type ItemMetrics,
 } from './rules.js';
 import type { PageGroup, ScanItem, ScanRun, ScanStore } from './scan-store.js';
@@ -34,6 +42,8 @@ export const MAX_TRIES = 2;
 export const REPAIR_AFTER_MS = 10 * 60 * 1000;
 /** Confirmations are claimed after every daily item. */
 const CONFIRM_ORDER = 100_000;
+/** Fill passes in a row a report may fail to load in before its day is filled as of unknown version. */
+export const MAX_READ_TRIES = 5;
 
 export interface ScanLog {
   info(message: string): void;
@@ -74,7 +84,23 @@ export function metricsOf(report: AggregatedReport): ItemMetrics {
     fcp: value('fcp'),
     speedIndex: value('speedIndex'),
     verdict: verdictWord(report.targets?.gaps ?? []),
+    lighthouseVersion: reportVersion(report),
   };
+}
+
+/**
+ * The Lighthouse version a day is filed under: the median run's, the run the day's headline
+ * score describes. Not the report's own `lighthouseVersion`, which is the first run's: during a
+ * PSI rollout the 10 runs can land on two versions, and the first run's would file the day under
+ * a version its score did not come from. Older reports with no median-run version fall back to it.
+ */
+export function reportVersion(report: Pick<AggregatedReport, 'lighthouseVersion'> & { environment?: { lighthouseVersion?: string } }): string | null {
+  return knownVersion(report.environment?.lighthouseVersion) ?? knownVersion(report.lighthouseVersion);
+}
+
+/** A report's Lighthouse version, or null when PSI did not say ("unknown"). */
+export function knownVersion(version: string | null | undefined): string | null {
+  return version && version !== 'unknown' ? version : null;
 }
 
 export class DailyScan {
@@ -84,6 +110,24 @@ export class DailyScan {
   /** The day the "no page is on" warning was last logged, so a tick a minute does not repeat it. */
   private noPagesLogged: string | null = null;
   private timer: NodeJS.Timeout | null = null;
+  /**
+   * The first version fill pass after start (see fillVersions), which record() waits for. Later
+   * passes (retries, the daily pass) are not waited for: a day they have not reached yet only
+   * pauses the 10 point rule (see baselineOf), so a slow or failing retry never holds up a save.
+   * Resolved when start() was not called, as in tests.
+   */
+  private firstFill: Promise<void> = Promise.resolve();
+  /** The latest fill pass, settled either way: what a pass already running hands back (see startFill). */
+  private lastFill: Promise<void> = Promise.resolve();
+  /** True from start() until a fill pass succeeds; a tick starts a failed one again (see startFill). */
+  private fillPending = false;
+  private filling = false;
+  /** The India day of the last fill pass that succeeded: a new day runs one more pass (see tick). */
+  private fillDay: string | null = null;
+  /** Passes in a row each report failed to load in, so one that keeps failing is given up on (see fillVersions). */
+  private readonly readFailures = new Map<string, number>();
+  /** The last fill warning logged, so a retry a minute does not repeat it. */
+  private fillWarned: string | null = null;
 
   constructor(private readonly options: DailyScanOptions) {
     this.owner = options.owner ?? `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -107,13 +151,128 @@ export class DailyScan {
     return this.now();
   }
 
-  /** Ticks now, then once a minute. The timer does not keep the process alive. */
+  /** Fills versions, then ticks now and once a minute. The timer does not keep the process alive. */
   start(): void {
+    // Started first, and record() waits for this first pass: no day is judged against history it has not reached.
+    this.fillPending = true;
+    this.firstFill = this.startFill();
     const tick = () =>
       void this.tick().catch((error) => this.options.log.warn(`daily scan tick failed: ${messageOf(error)}`));
     tick();
     this.timer = setInterval(tick, TICK_MS);
     this.timer.unref();
+  }
+
+  /**
+   * Runs a fill pass unless one is running, and returns it (settled either way). A failed pass
+   * stays pending, and the next tick starts it again, so a dropped connection at start does not
+   * leave history unfilled until the next restart. Meanwhile unfilled days do not count toward a
+   * known version's score baseline (see baselineOf): the 10 point rule is paused, never compared
+   * across versions.
+   */
+  private startFill(): Promise<void> {
+    if (this.filling) return this.lastFill;
+    this.filling = true;
+    this.lastFill = this.fillVersions().then(
+      () => {
+        this.fillPending = false;
+        this.fillDay = istDate(this.now());
+      },
+      (error) => {
+        // Tried every minute: the same failure is logged once, not 1,440 times a day.
+        const message = `daily scan: could not fill Lighthouse versions, trying again next minute: ${messageOf(error)}`;
+        if (message !== this.fillWarned) this.options.log.warn(message);
+        this.fillWarned = message;
+      },
+    ).finally(() => {
+      this.filling = false;
+    });
+    return this.lastFill;
+  }
+
+  /**
+   * Fills the Lighthouse version of days and open issues saved without one, from their saved
+   * reports. Without it those days would not count toward a known version's score baseline, and
+   * the 10 point rule would stay paused on every page. Runs at start (record() waits for that
+   * first pass), again on each failure, and once a day after (for days a process on older code
+   * saved meanwhile). A filled record is skipped next time, so a restart resumes. Update only.
+   *
+   * Null is written when the report is gone, names no version, or can never be read: the error is
+   * one no retry fixes (see isPermanentReadError), or the report failed in MAX_READ_TRIES passes
+   * in a row. A report that cannot be read for now (a dropped connection) is passed over in this
+   * pass, leaving that day unfilled: written as null, it would be "unknown" for good. One such
+   * report does not hold up the rest, and the pass then fails so the next tick tries again.
+   *
+   * An open issue saved before versions were stored (no version field on its baseline) whose
+   * baseline report gives no version takes the version of the day it opened on. An issue the new
+   * code saved with a null version is never filled: its baseline mixes every version's days.
+   */
+  async fillVersions(): Promise<number> {
+    const { store, log } = this.options;
+    let filled = 0;
+    let unread = 0;
+    let unreadable = 0;
+    /** The version to write, or undefined to leave the record unfilled and try it again on the next pass. */
+    const versionOf = async (reportId: string | null | undefined): Promise<string | null | undefined> => {
+      if (!reportId) return null;
+      try {
+        const report = await this.options.reports.loadReport(reportId);
+        this.readFailures.delete(reportId);
+        return report ? reportVersion(report) : null;
+      } catch (error) {
+        const failures = (this.readFailures.get(reportId) ?? 0) + 1;
+        this.readFailures.set(reportId, failures);
+        // An error no retry fixes, or one that has kept failing for MAX_READ_TRIES passes: give up on it.
+        if (isPermanentReadError(error) || failures >= MAX_READ_TRIES) {
+          this.readFailures.delete(reportId);
+          unreadable++;
+          return null;
+        }
+        unread++;
+        return undefined;
+      }
+    };
+    // Paged by id, so an item passed over is not read again in this pass.
+    let after: ObjectId | undefined;
+    for (;;) {
+      const items = await store.itemsWithoutVersion(200, after);
+      if (items.length === 0) break;
+      for (const item of items) {
+        after = item._id!;
+        const version = await versionOf(item.reportId);
+        if (version === undefined) continue;
+        await store.setItemVersion(item._id!, version);
+        filled++;
+      }
+    }
+    // Open issues whose baseline was saved before versions were stored (no version field); each is filled once.
+    for (const issue of await store.issuesWithoutVersion()) {
+      let version = await versionOf(issue.baseline.reportId);
+      if (version === undefined) continue;
+      if (version === null) {
+        const openDay = await store.scanItemVersion(issue.openScanId, issue.url, issue.strategy);
+        // The day it opened on is not filled yet (its report failed to load in this pass): its version may well be
+        // known on the next pass, so leave the issue unfilled rather than writing "not known" for good, and fail
+        // this pass so the next tick tries again. Written as null, the issue would be judged "unknown" meanwhile.
+        if (openDay === undefined) {
+          unread++;
+          continue;
+        }
+        version = openDay;
+      }
+      // Null when neither its report nor its opening day names a version: final, as for a day.
+      await store.setIssueVersion(issue._id!, version);
+      filled++;
+    }
+    if (filled > 0) log.info(`daily scan: filled the Lighthouse version of ${filled} saved days and issues`);
+    if (unreadable > 0) {
+      // Logged, because these days now count as of unknown version for good: they pause the 10 point rule, never compare.
+      log.warn(
+        `daily scan: ${unreadable} saved report${unreadable === 1 ? '' : 's'} could not be read (corrupt, a bad id, or failing ${MAX_READ_TRIES} times in a row), so ${unreadable === 1 ? 'its day is' : 'their days are'} filled as of unknown Lighthouse version`,
+      );
+    }
+    if (unread > 0) throw new Error(`${unread} saved report${unread === 1 ? '' : 's'} could not be read`);
+    return filled;
   }
 
   stop(): void {
@@ -124,6 +283,9 @@ export class DailyScan {
   /** Starts today's scan when it is due, returns expired leases to the queue, and wakes the worker. */
   async tick(): Promise<void> {
     const now = this.now();
+    // A failed pass again, and one pass a day after a success: a process still on older code (a deploy) can save
+    // days without a version after this one's fill. Neither pass is waited for (see firstFill).
+    if (this.fillPending || (this.fillDay !== null && this.fillDay !== istDate(now))) void this.startFill();
     const settings = await this.options.store.settings();
     const today = await this.options.store.run(istDate(now));
     // A day whose scan had no items is not scanned yet: it starts again once a page is on.
@@ -312,6 +474,9 @@ export class DailyScan {
   /** Stores a measured item, then runs the drop check and the issue flow. */
   async record(item: ScanItem, { reportId, metrics }: MeasureResult): Promise<void> {
     const { store } = this.options;
+    // History saved before versions were stored must have its versions before a day is compared with it. Only the
+    // first fill pass is waited for: what a retry has not reached yet only pauses the 10 point rule.
+    await this.firstFill;
     const now = this.now();
 
     if (item.kind === 'confirm') {
@@ -332,9 +497,12 @@ export class DailyScan {
       open = null;
     }
     const history = await store.history(item.url, item.strategy, item.scanId, BASELINE_DAYS);
-    const baseline = baselineOf(history.map(historyMetrics)) ?? null;
-    // With an issue open, the day is compared with the baseline frozen when it opened.
-    const compareWith = open ? open.baseline : baseline;
+    // Built for today's Lighthouse version: across a version change only the PASS to FAIL rule compares.
+    const baseline = baselineOf(history.map(historyMetrics), metrics.lighthouseVersion ?? null) ?? null;
+    // With an issue open, the day is compared with the baseline frozen when it opened. One of unknown version
+    // never matches a known one (see frozenBaseline), so its score is not compared across versions.
+    const frozen = open ? frozenBaseline(open.baseline) : null;
+    const compareWith = frozen ?? baseline;
     const drop = compareWith !== null && isDrop(compareWith, metrics);
     const fields: Partial<ScanItem> = { ...metrics, reportId, finishedAt: now, baseline: compareWith, drop, error: null };
     fields.delta = compareWith === null ? null : metrics.score - compareWith.score;
@@ -343,8 +511,13 @@ export class DailyScan {
       return;
     }
 
-    if (open) {
-      await this.trackRecovery(open, item.scanId, isRecovered(open.baseline, metrics), metrics, reportId);
+    if (open && open.baseline.lighthouseVersion === undefined) {
+      // The fill has not reached this issue's baseline yet (a retry is pending): its version may well be known
+      // a minute from now. Judging it now as "unknown" would post a wrong comment that is never taken back, so
+      // the day is not judged at all. A report that keeps failing is given up on after MAX_READ_TRIES passes.
+      this.options.log.info(`daily scan ${item.scanId}: issue #${open.issueNumber} is not judged today; its baseline's Lighthouse version is not filled yet`);
+    } else if (open) {
+      await this.trackRecovery(open, item.scanId, isRecovered(frozen!, metrics, open.openedBy ?? null), metrics, reportId);
     } else if (drop) {
       // Single runs move a lot: confirm with one more run of the same item today.
       const confirm: ScanItem = {
@@ -404,6 +577,8 @@ export class DailyScan {
         closedAt: null,
         openScanId: item.scanId,
         baseline,
+        // Both runs: a day that turned FAIL in one run but only fell in score in the other is a score drop.
+        openedBy: dropKind(baseline, [today, metrics]),
         goodDays: 0,
         lastGoodScanId: null,
       });
@@ -431,13 +606,44 @@ export class DailyScan {
   private async trackRecovery(
     open: NonNullable<Awaited<ReturnType<ScanStore['openIssue']>>>,
     scanId: string,
-    recovered: boolean,
+    recovered: boolean | null,
     metrics: ItemMetrics,
     reportId: string,
   ): Promise<void> {
     const { store, issues, log } = this.options;
     // An older day's result arriving late (scans overlapping at midnight) does not move the count either way.
     if (open.lastGoodScanId !== null && scanId < open.lastGoodScanId) return;
+    // The day is on another Lighthouse version than the issue's baseline, and the verdict alone cannot judge this
+    // drop: the day is not judged. Nothing is written to the count: it is not a good day, so (as with a day with no
+    // result) the "in a row" rule below starts any run again from the next good day; and it is not a bad day, so it
+    // does not undo one either. A single canary day on another version therefore costs one day, not the run.
+    if (recovered === null) {
+      // Already judged back for RECOVERY_DAYS in a row on comparable days, and only the close failed: try the close
+      // again, since later days may all be on the other version and never reach the retry below.
+      if (open.goodDays >= RECOVERY_DAYS) {
+        // No table: this day was not judged, and its numbers are on another version than the baseline.
+        await this.closeRecovered(open, scanId, null);
+        return;
+      }
+      // Say on the issue, once per version (by major and minor, as everywhere else), why it is not closing.
+      const version = metrics.lighthouseVersion ?? null;
+      if (!issues || !version || (open.versionNoted && sameVersion(open.versionNoted, version))) return;
+      try {
+        await issues.comment(open.issueNumber, versionChangeComment(open.baseline, version));
+      } catch (error) {
+        log.warn(`daily scan ${scanId}: could not comment on issue #${open.issueNumber}: ${messageOf(error)}`);
+        return;
+      }
+      // The comment is posted: record that apart from it, tried twice (as an issue record is), so a failed write
+      // is logged as what it is and, unless both tries fail, does not post the same comment again tomorrow.
+      const note = () => store.updateIssue(open, { versionNoted: version });
+      await note()
+        .catch(() => note())
+        .catch((error) =>
+          log.warn(`daily scan ${scanId}: commented on issue #${open.issueNumber} but could not record it (${messageOf(error)}); the comment may be posted again`),
+        );
+      return;
+    }
     if (!recovered) {
       if (open.goodDays !== 0 || open.recoveryCommented) await store.updateIssue(open, { goodDays: 0, recoveryCommented: false });
       return;
@@ -451,13 +657,34 @@ export class DailyScan {
     const goodDays = reached ? open.goodDays : open.goodDays > 0 && open.lastGoodScanId === previousDay(scanId) ? open.goodDays + 1 : 1;
     await store.updateIssue(open, { goodDays, lastGoodScanId: scanId });
     if (goodDays < RECOVERY_DAYS) return;
+    await this.closeRecovered(open, scanId, { metrics, reportId });
+  }
+
+  /**
+   * Posts the recovery comment (once) and closes an issue that is back at its baseline; a failed close is tried
+   * again later. `goodDay` is the good day that reached the recovery, shown in the comment's table; null when
+   * the close is retried on a day that was not judged, whose numbers say nothing about the baseline.
+   */
+  private async closeRecovered(
+    open: NonNullable<Awaited<ReturnType<ScanStore['openIssue']>>>,
+    scanId: string,
+    goodDay: { metrics: ItemMetrics; reportId: string } | null,
+  ): Promise<void> {
+    const { store, issues, log } = this.options;
     if (!issues) {
       log.info(`daily scan ${scanId}: ${open.url} (${open.strategy}) recovered; the perf issue flow is off, so issue #${open.issueNumber} stays open`);
       return;
     }
     try {
       if (!open.recoveryCommented) {
-        await issues.comment(open.issueNumber, recoveryComment(open.baseline, metrics, scanId, reportLink(this.options.publicUrl, reportId)));
+        // A good day whose score could not be compared was judged by the verdict alone: no score table for it.
+        const frozen = frozenBaseline(open.baseline);
+        const comment = !goodDay
+          ? recoveryCommentWithoutTable(open.lastGoodScanId)
+          : scoreComparable(frozen, goodDay.metrics)
+            ? recoveryComment(open.baseline, goodDay.metrics, scanId, reportLink(this.options.publicUrl, goodDay.reportId))
+            : recoveryCommentByVerdict(frozen, goodDay.metrics, scanId, reportLink(this.options.publicUrl, goodDay.reportId));
+        await issues.comment(open.issueNumber, comment);
         await store.updateIssue(open, { recoveryCommented: true });
       }
       await issues.close(open.issueNumber);
@@ -503,12 +730,22 @@ function historyMetrics(item: ScanItem): ItemMetrics & { reportId: string | null
     fcp: item.fcp ?? null,
     speedIndex: item.speedIndex ?? null,
     verdict: item.verdict ?? 'PASS',
+    lighthouseVersion: item.lighthouseVersion ?? null,
     reportId: item.reportId,
   };
 }
 
 function delta(item: ScanItem, metrics: ItemMetrics): number | null {
   return item.baseline ? metrics.score - item.baseline.score : null;
+}
+
+/**
+ * A report read error that no retry can fix: the stored report is not valid JSON (the MongoDB
+ * store parses it; the file store already returns null for that), or its id is one the file
+ * store refuses. Anything else (a dropped connection, a timeout) may pass, and is tried again.
+ */
+export function isPermanentReadError(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && error.message.startsWith('invalid reportId'));
 }
 
 function isDuplicate(error: unknown): boolean {

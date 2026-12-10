@@ -27,6 +27,13 @@ interface Cell {
   verdict?: 'PASS' | 'FAIL' | null;
   baselineScore?: number | null;
   delta?: number | null;
+  /** The Lighthouse version PSI measured this day on; null when not known. */
+  lighthouseVersion?: string | null;
+  /**
+   * Why the 10 point rule did not compare this day (too few days on a new Lighthouse version, or a
+   * baseline on another version), in words; null when it did. Only PASS to FAIL counted then.
+   */
+  pauseNote?: string | null;
   drop?: boolean;
   confirmed?: boolean | null;
   /** The state of the same-day second run that confirms a drop, when there is one. */
@@ -341,6 +348,12 @@ function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () => Prom
   const count = (status: Cell['status']) => cells.filter((cell) => cell.status === status).length;
   // Second runs of a drop that failed: Retry counts them too.
   const secondRunsFailed = cells.filter((cell) => cell.confirmStatus === 'failed').length;
+  // PSI picks the Lighthouse version; a scan can straddle an update, so every version seen is listed.
+  const versions = [...new Set(cells.map((cell) => cell.lighthouseVersion).filter((version): version is string => Boolean(version)))].sort((a, b) =>
+    // As version numbers: 13.9.0 before 13.10.0.
+    a.localeCompare(b, undefined, { numeric: true }),
+  );
+  const paused = cells.filter((cell) => cell.pauseNote).length;
   const ranToday = run?.scanId === data.today;
   return (
     <div className="panel">
@@ -379,6 +392,20 @@ function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () => Prom
               {secondRunsFailed > 0 ? `, ${secondRunsFailed} second run${secondRunsFailed === 1 ? '' : 's'} failed` : ''}
             </dd>
           </div>
+          {versions.length > 0 && (
+            <div>
+              <dt>Lighthouse</dt>
+              <dd>
+                {versions.join(', ')}
+                {paused > 0 && (
+                  <span className="muted" title="Scores are not compared across Lighthouse versions. PASS to FAIL still counts as a drop. Each item's score says why.">
+                    {' '}
+                    (10 point rule paused on {paused} item{paused === 1 ? '' : 's'})
+                  </span>
+                )}
+              </dd>
+            </div>
+          )}
         </dl>
       ) : (
         <p className="muted">No scan yet.</p>
@@ -624,9 +651,12 @@ function ResultCell({ cell }: { cell: Cell | null }) {
           ({Math.round(cell.scoreMin ?? score)}–{Math.round(cell.scoreMax ?? score)})
         </span>
         {delta !== null && (
-          <span className={cell.drop ? 'text-bad' : 'muted'} title={`Baseline ${Math.round(cell.baselineScore ?? 0)}`}>
+          <span
+            className={cell.drop ? 'text-bad' : 'muted'}
+            title={`Baseline ${Math.round(cell.baselineScore ?? 0)}${cell.pauseNote ? `. ${cell.pauseNote}` : ''}`}
+          >
             {delta > 0 ? '+' : ''}
-            {delta} vs baseline
+            {delta} vs baseline{cell.pauseNote ? ' (paused)' : ''}
           </span>
         )}
         <span className={cell.verdict === 'FAIL' ? 'text-bad' : 'text-good'}>{cell.verdict}</span>

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { atomicUpsert, closeMongo, connectMongo, update } from '../src/db/mongo.js';
-import { FileStore } from '../src/report-store.js';
+import { FileStore, type ReportStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import type { IssueClient } from '../src/scan/github.js';
@@ -51,7 +51,8 @@ class FakeIssues implements IssueClient {
   }
 }
 
-const metrics = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS'): ItemMetrics => ({
+const metrics = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS', lighthouseVersion: string | null = '13.6.0'): ItemMetrics => ({
+  lighthouseVersion,
   score,
   scoreMin: score - 2,
   scoreMax: score + 2,
@@ -69,7 +70,9 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
   const store = new ScanStore(`test-${randomBytes(4).toString('hex')}`);
   let previousDb: string | undefined;
   let dir: string;
-  // 07:30 IST on a random day between 2200 and about 2470: no other run uses it.
+  // 07:30 IST on a random day between 2200 and about 7600. Nothing is ever deleted from the test
+  // database, so the days earlier runs used pile up: a narrower range (it was 100,000 days) made a
+  // test land on a day already scanned often enough to fail runNow once in a few runs.
   let clock: Date;
   const tag = randomBytes(4).toString('hex');
   const logs: string[] = [];
@@ -92,15 +95,20 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
   }
 
   /** One scan day: start it, then give every item (and any confirmation) the scores asked for. */
-  async function scanDay(scan: DailyScan, offsetDays: number, score: number, confirmScore = score, verdict: 'PASS' | 'FAIL' = 'PASS') {
+  async function scanDay(scan: DailyScan, offsetDays: number, score: number, confirmScore = score, verdict: 'PASS' | 'FAIL' = 'PASS', version: string | null | 'omit' = '13.6.0') {
     const start = clock;
     clock = new Date(start.getTime() + offsetDays * DAY);
-    const { started, scanId } = await scan.runNow('test');
-    expect(started).toBe(true);
+    const started = await scan.runNow('test');
+    // The whole answer on failure: which day, and why it did not start.
+    expect(started).toMatchObject({ started: true });
+    const { scanId } = started;
     for (;;) {
       const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
       if (!item) break;
-      const result: MeasureResult = { reportId: `${item.kind}-${scanId}`, metrics: metrics(item.kind === 'confirm' ? confirmScore : score, verdict) };
+      const measured = metrics(item.kind === 'confirm' ? confirmScore : score, verdict, version === 'omit' ? null : version);
+      // 'omit': a day as saved before versions were stored, with no version field at all.
+      if (version === 'omit') delete measured.lighthouseVersion;
+      const result: MeasureResult = { reportId: `${item.kind}-${scanId}`, metrics: measured };
       await scan.record(item, result);
     }
     await store.finishRunIfDone(scanId, clock);
@@ -115,7 +123,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
   });
 
   beforeEach(() => {
-    clock = new Date(Date.UTC(2200, 0, 1, 2, 0) + randomInt(0, 100_000) * DAY);
+    clock = new Date(Date.UTC(2200, 0, 1, 2, 0) + randomInt(0, 2_000_000) * DAY);
     logs.length = 0;
   });
 
@@ -401,6 +409,114 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await app.close();
   });
 
+  it('pauses only the 10 point rule after a Lighthouse update, and names the version in the issue (item 6)', async () => {
+    const url = await onlyPage('lh-version');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // PSI moves to 13.7.0 and the score falls 20 points, still PASS: no drop, no second run.
+    const quiet = await scanDay(scan, 1, 70, 70, 'PASS', '13.7.0');
+    const [quietItem] = (await store.items(quiet)).filter((item) => item.kind === 'scan');
+    expect(quietItem).toMatchObject({ lighthouseVersion: '13.7.0', drop: false, baseline: { scoreRule: false, lighthouseVersion: '13.7.0' } });
+    expect(issues.opened).toHaveLength(0);
+    // PASS to FAIL on the new version is still a drop.
+    await scanDay(scan, 1, 69, 69, 'FAIL', '13.7.0');
+    expect(issues.opened).toHaveLength(1);
+    expect(issues.opened[0]!.body).toContain('Measured on Lighthouse 13.7.0.');
+    expect(issues.opened[0]!.body).toContain('the 10 point rule does not compare against it');
+    expect(issues.opened[0]!.title).toBe(`Speed drop: /scan-test-${tag}-lh-version (mobile), PASS to FAIL on Lighthouse 13.7.0`);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'verdict', baseline: { lighthouseVersion: '13.7.0', scoreRule: false } });
+  });
+
+  it('keeps a score-drop issue open across a Lighthouse update while the page still passes (review #1)', async () => {
+    const url = await onlyPage('lh-score');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // 75 PASS on 13.6.0: a score drop, confirmed.
+    await scanDay(scan, 1, 75);
+    expect(issues.opened).toHaveLength(1);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'score' });
+    // One good day on 13.6.0 (88 is within 5 of 90): the run starts.
+    await scanDay(scan, 1, 88);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 1 });
+    // PSI moves to 13.7.0 and the page stays at 75 PASS: before the fix, 2 PASS days closed it.
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    // A day that cannot be judged writes nothing to the count (review 4 #5): neither good nor bad.
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 1 });
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    // A patch release is the same version: no second comment (review 3 #3).
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.1');
+    expect(issues.closed).toEqual([]);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ state: 'open', versionNoted: '13.7.0' });
+    // One "does not close by itself" comment, not one a day or one a patch, worded as "while" (review 4 #5).
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.comments[0]!.body).toContain('while PSI measures this page on another version than the baseline');
+    expect(issues.comments[0]!.body).toContain('this issue does not close by itself');
+  });
+
+  it('lets one canary day on another version cost one day, not the run, and still close the issue (review 4 #5)', async () => {
+    const url = await onlyPage('lh-canary');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    await scanDay(scan, 1, 75);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'score' });
+    // A good day on 13.6.0, then one day PSI served on 13.7.0 (a rollout canary), then back on 13.6.0.
+    await scanDay(scan, 1, 88);
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 1 });
+    // Back on 13.6.0: the canary day was not a good day, so "in a row" starts again at 1, then reaches 2 and closes.
+    await scanDay(scan, 1, 88);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 1 });
+    await scanDay(scan, 1, 88);
+    expect(issues.closed).toEqual([101]);
+    // The canary's comment said "while", so the close that follows does not contradict it.
+    expect(issues.comments).toHaveLength(2);
+    expect(issues.comments[0]!.body).toContain('PSI measured this page on Lighthouse 13.7.0');
+    expect(issues.comments[0]!.body).toContain("Days back on the baseline's version are judged as before");
+    expect(issues.comments[1]!.body).toContain('Back at the baseline for 2 days in a row');
+  });
+
+  it('comments once when a Lighthouse update leaves a FAIL-baseline issue unable to close by itself (item 6)', async () => {
+    const url = await onlyPage('lh-fail');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [60, 61, 59]) await scanDay(scan, 1, score, score, 'FAIL');
+    await scanDay(scan, 1, 45, 45, 'FAIL');
+    expect(issues.opened).toHaveLength(1);
+    // Two FAIL days on 13.7.0 at the old baseline score: neither counts, one comment.
+    await scanDay(scan, 1, 60, 60, 'FAIL', '13.7.0');
+    await scanDay(scan, 1, 60, 60, 'FAIL', '13.7.0');
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.comments[0]!.body).toContain('this issue does not close by itself');
+    expect(issues.closed).toEqual([]);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 0, versionNoted: '13.7.0' });
+  });
+
+  it('fills the Lighthouse version of days saved before versions were stored, from their reports (item 6)', async () => {
+    await onlyPage('lh-fill');
+    const scan = scanWith(null);
+    const scanId = await scanDay(scan, 1, 90, 90, 'PASS', 'omit');
+    const [item] = (await store.items(scanId)).filter((entry) => entry.kind === 'scan');
+    expect(item).not.toHaveProperty('lighthouseVersion');
+    const filler = new DailyScan({
+      store,
+      // Only loadReport is read; this day's report says 13.6.0, any other is not found.
+      reports: { loadReport: async (id: string) => (id === item!.reportId ? { lighthouseVersion: '13.6.0' } : null) } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    expect(await filler.fillVersions()).toBeGreaterThan(0);
+    expect((await store.items(scanId)).find((entry) => entry.kind === 'scan')).toMatchObject({ lighthouseVersion: '13.6.0' });
+    // Filled once: a second pass finds nothing of this day to change.
+    await filler.fillVersions();
+    expect((await store.items(scanId)).find((entry) => entry.kind === 'scan')).toMatchObject({ lighthouseVersion: '13.6.0' });
+  });
+
   it('measures an item with one runReport, saves its report, and finishes the scan', async () => {
     const url = await onlyPage('measure');
     const scan = scanWith(null, `measure-${tag}`);
@@ -410,7 +526,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(item).toMatchObject({ url, status: 'done', tries: 1, drop: false, baseline: null });
     expect(item!.score).toBeGreaterThan(0);
     expect(['PASS', 'FAIL']).toContain(item!.verdict);
-    expect(await new FileStore(dir).loadReport(item!.reportId!)).not.toBeNull();
+    const report = await new FileStore(dir).loadReport(item!.reportId!);
+    expect(report).not.toBeNull();
+    // The real path for the version (item 6): a real PSI response (Lighthouse 13.6.0) through runReport carries
+    // the median run's version in the saved report, and the scan files the day under it.
+    expect(report!.environment.lighthouseVersion).toBe('13.6.0');
+    expect(item!.lighthouseVersion).toBe('13.6.0');
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });
 
@@ -523,6 +644,185 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.closed).toEqual([101]);
     expect(issues.comments).toHaveLength(1);
     expect(await store.openIssue(url, 'mobile')).toBeNull();
+  });
+
+  it('does not close an issue of unknown baseline version because a new version scores higher (verify A)', async () => {
+    const url = await onlyPage('lh-unknown');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // PSI named no version on these days: the issue's baseline is frozen with none.
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score, score, 'PASS', null);
+    await scanDay(scan, 1, 70, 70, 'PASS', null);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'score', baseline: { lighthouseVersion: null } });
+    // Days on 13.7.0 score 88, within 5 of the old 90 only because the version changed: not a recovery.
+    await scanDay(scan, 1, 88, 88, 'PASS', '13.7.0');
+    await scanDay(scan, 1, 88, 88, 'PASS', '13.7.0');
+    const last = await scanDay(scan, 1, 88, 88, 'PASS', '13.7.0');
+    expect(issues.closed).toEqual([]);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 0, versionNoted: '13.7.0' });
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.comments[0]!.body).toContain("the Lighthouse version of this issue's baseline is not known");
+    // The stored day says why the score was not compared.
+    const [day] = (await store.items(last)).filter((entry) => entry.kind === 'scan');
+    expect(day!.baseline).toMatchObject({ lighthouseVersion: 'unknown' });
+  });
+
+  /** A score issue opened on 13.6.0 days: baseline 90, drop day 75. */
+  async function scoreIssue(name: string, issues: IssueClient) {
+    const url = await onlyPage(name);
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    const openDay = await scanDay(scan, 1, 75);
+    const issue = (await store.openIssue(url, 'mobile'))!;
+    expect(issue).toMatchObject({ openedBy: 'score', openScanId: openDay, baseline: { lighthouseVersion: '13.6.0' } });
+    return { url, scan, issue, openDay };
+  }
+
+  it("fills an issue baseline whose report gives no version from the day it opened on (review 5 #2)", async () => {
+    const { url, issue } = await scoreIssue('lh-fallback', new FakeIssues());
+    // As saved before versions were stored: no version field on its baseline at all.
+    const { lighthouseVersion: _dropped, ...legacy } = issue.baseline;
+    await store.updateIssue(issue, { baseline: legacy as typeof issue.baseline });
+    const filler = new DailyScan({
+      store,
+      // Every report is gone: the version can only come from the day the issue opened on.
+      reports: { loadReport: async () => null } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    await filler.fillVersions();
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: '13.6.0' } });
+  });
+
+  it('never writes a version on a baseline the new code saved as unknown: it mixes every version (self-review S3)', async () => {
+    const url = await onlyPage('lh-unknown-final');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // Baseline days on 13.6.0, then the drop on a day PSI named no version for: the baseline is built from
+    // days of every version and saved with lighthouseVersion null.
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    await scanDay(scan, 1, 70, 70, 'PASS', null);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: null } });
+    // A fill pass, with every report naming 13.6.0 (as the newest baseline day's would): the baseline stays unknown.
+    const filler = new DailyScan({
+      store,
+      reports: { loadReport: async () => ({ lighthouseVersion: '13.6.0' }) } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    await filler.fillVersions();
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ baseline: { lighthouseVersion: null } });
+  });
+
+  it('does not judge an issue the fill has not reached yet, so it posts no wrong comment (review 5 #1)', async () => {
+    const issues = new FakeIssues();
+    const { url, scan, issue } = await scoreIssue('lh-unfilled', issues);
+    // As saved before versions were stored, and not filled yet: no version field on the baseline at all.
+    const { lighthouseVersion: _dropped, ...unfilled } = issue.baseline;
+    await store.updateIssue(issue, { baseline: unfilled as typeof issue.baseline });
+    await scanDay(scan, 1, 88, 88, 'PASS', '13.7.0');
+    await scanDay(scan, 1, 88, 88, 'PASS', '13.7.0');
+    expect(issues.comments).toEqual([]);
+    expect(issues.closed).toEqual([]);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ goodDays: 0 });
+    expect(await store.openIssue(url, 'mobile')).not.toHaveProperty('versionNoted');
+    expect(logs.some((line) => line.includes(`issue #${issue.issueNumber} is not judged today`))).toBe(true);
+  });
+
+  it('records a posted version comment apart from it, tried twice, so a failed write does not repeat it (review 5 #7)', async () => {
+    const issues = new FakeIssues();
+    const { url, scan } = await scoreIssue('lh-note-retry', issues);
+    const original = store.updateIssue.bind(store);
+    let failures = 1;
+    store.updateIssue = async (target, fields) => {
+      if ('versionNoted' in fields && failures-- > 0) throw new Error('connection dropped');
+      return original(target, fields);
+    };
+    try {
+      await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+      await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    } finally {
+      store.updateIssue = original;
+    }
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ versionNoted: '13.7.0' });
+    expect(issues.comments).toHaveLength(1);
+  });
+
+  it('retries a close on a day that was not judged with a recovery comment that has no cross-version table (review 5 #3)', async () => {
+    let commentFailures = 1;
+    class FlakyIssues extends FakeIssues {
+      override async comment(number: number, body: string) {
+        if (body.startsWith('Back at') && commentFailures-- > 0) throw new Error('GitHub 502');
+        return super.comment(number, body);
+      }
+    }
+    const issues = new FlakyIssues();
+    const { url, scan } = await scoreIssue('lh-close-notable', issues);
+    // Two good days on 13.6.0: the recovery comment fails, so the close is not tried.
+    await scanDay(scan, 1, 89);
+    const lastGood = await scanDay(scan, 1, 89);
+    const reached = (await store.openIssue(url, 'mobile'))!;
+    expect(reached.goodDays).toBe(2);
+    // Never written: the comment failed before it could be.
+    expect(reached.recoveryCommented).not.toBe(true);
+    // A day on 13.7.0 retries the close, naming the last good day, with no table of 13.7.0 numbers.
+    await scanDay(scan, 1, 55, 55, 'PASS', '13.7.0');
+    expect(issues.closed).toEqual([101]);
+    expect(issues.comments).toEqual([{ number: 101, body: `Back at the baseline for 2 days in a row (latest: ${lastGood}). Closing.` }]);
+  });
+
+  it('closes a verdict issue that passes again on a new version without a cross-version score table (verify 5 #5)', async () => {
+    const url = await onlyPage('lh-verdict-close');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // 85 FAIL on both runs: PASS to FAIL, and not 10 points down, so a verdict drop.
+    await scanDay(scan, 1, 85, 85, 'FAIL');
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'verdict' });
+    // PSI moves to 13.7.0 and the page passes again at 60 for 2 days: judged by the verdict, it closes.
+    await scanDay(scan, 1, 60, 60, 'PASS', '13.7.0');
+    const latest = await scanDay(scan, 1, 60, 60, 'PASS', '13.7.0');
+    expect(issues.closed).toEqual([101]);
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.comments[0]!.body).toContain(`PASS again for 2 days in a row on Lighthouse 13.7.0 (latest: ${latest}). Closing.`);
+    expect(issues.comments[0]!.body).not.toContain('| Score |');
+    expect(issues.comments[0]!.body).not.toContain('Back at the baseline');
+  });
+
+  it('tries a failed close again on a day that cannot be judged, instead of wiping the reached recovery (verify C)', async () => {
+    const url = await onlyPage('close-retry-version');
+    let closeFailures = 1;
+    class FlakyIssues extends FakeIssues {
+      override async close(number: number) {
+        if (closeFailures > 0) {
+          closeFailures -= 1;
+          throw new Error('GitHub 502');
+        }
+        return super.close(number);
+      }
+    }
+    const issues = new FlakyIssues();
+    const scan = scanWith(issues, `close-retry-version-${tag}`);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // A score drop (75, still PASS) on 13.6.0.
+    await scanDay(scan, 1, 75);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ openedBy: 'score' });
+    // Two good days in a row on 13.6.0: the recovery comment is posted, the close fails.
+    await scanDay(scan, 1, 89);
+    await scanDay(scan, 1, 89);
+    expect(issues.closed).toEqual([]);
+    expect((await store.openIssue(url, 'mobile'))!.goodDays).toBe(2);
+    // PSI moves to 13.7.0: no later day of this score issue can be judged. The close is tried again, not wiped.
+    await scanDay(scan, 1, 75, 75, 'PASS', '13.7.0');
+    expect(issues.closed).toEqual([101]);
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+    // One "Back at the baseline" comment, and no contradicting "does not close by itself" one.
+    expect(issues.comments).toHaveLength(1);
+    expect(issues.comments[0]!.body).toContain('Back at the baseline');
   });
 
   it('still queues the second run once when queuing it loses the connection the first time (third review #1)', async () => {

@@ -3,11 +3,11 @@
  * growing arrays. Writes are inserts, `$set` updates and upserts only: nothing
  * is deleted, dropped or `$unset`. A page leaves the scan with `active: false`.
  */
-import { ObjectId } from 'mongodb';
+import { ObjectId, type Filter } from 'mongodb';
 import { atomicUpsert, claimOne, count, find, findOne, getDBName, insert, insertMany, update } from '../db/mongo.js';
 import type { IndexSpec } from '../db/mongo-store.js';
 import type { Strategy } from '../types.js';
-import { nextDay, type Baseline, type ItemMetrics } from './rules.js';
+import { nextDay, type Baseline, type DropKind, type ItemMetrics } from './rules.js';
 
 export const SCAN_COLLECTIONS = {
   pages: 'scanPages',
@@ -121,6 +121,14 @@ export interface PerfIssue {
   lastGoodScanId: string | null;
   /** Set once the recovery comment is posted, so a failed close does not post it twice. */
   recoveryCommented?: boolean;
+  /** The Lighthouse version a "cannot close by itself" comment was posted for, so it is posted once per version. */
+  versionNoted?: string;
+  /**
+   * What opened the issue: the verdict turning from PASS to FAIL, or the score falling. After a
+   * Lighthouse update only a verdict issue can be judged, by the verdict. Missing on issues
+   * opened before this was stored: they wait, as a score issue does.
+   */
+  openedBy?: DropKind;
 }
 
 /** The MongoDB side of the daily scan, in the server's database. */
@@ -424,5 +432,60 @@ export class ScanStore {
 
   async updateIssue(issue: PerfIssue, fields: Partial<PerfIssue>): Promise<void> {
     await update<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { _id: issue._id }, fields);
+  }
+
+  /**
+   * Finished daily items saved before Lighthouse versions were stored, in id order, after `after`:
+   * the caller pages with the last id it saw, so an item it passed over is not served again.
+   */
+  itemsWithoutVersion(limit: number, after?: ObjectId): Promise<ScanItem[]> {
+    return find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      {
+        kind: 'scan',
+        status: 'done',
+        reportId: { $ne: null },
+        lighthouseVersion: { $exists: false },
+        ...(after ? { _id: { $gt: after } } : {}),
+      },
+      { sort: { _id: 1 }, limit, projection: { _id: 1, reportId: 1 } },
+    );
+  }
+
+  /** Fills an item's version once; null marks it looked up but not known. Update only, never over a stored value. */
+  async setItemVersion(id: ObjectId, version: string | null): Promise<void> {
+    await update<ScanItem>(this.db, SCAN_COLLECTIONS.items, { _id: id, lighthouseVersion: { $exists: false } }, { lighthouseVersion: version });
+  }
+
+  /**
+   * Open issues whose frozen baseline was saved before versions were stored: no version field at
+   * all. A baseline saved as null is final and not picked up: the new code built it for a day PSI
+   * named no version for, from days of every version, so no single version may be written on it
+   * later (that would compare its mixed-version score with one version's days).
+   */
+  issuesWithoutVersion(): Promise<PerfIssue[]> {
+    return find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open', 'baseline.lighthouseVersion': { $exists: false } } as Filter<PerfIssue>);
+  }
+
+  /** Fills an open issue's baseline version once. Update only, never over a stored value (null included). */
+  async setIssueVersion(id: ObjectId, version: string | null): Promise<void> {
+    await update<PerfIssue>(
+      this.db,
+      SCAN_COLLECTIONS.issues,
+      { _id: id, 'baseline.lighthouseVersion': { $exists: false } } as Filter<PerfIssue>,
+      { 'baseline.lighthouseVersion': version } as Partial<PerfIssue>,
+    );
+  }
+
+  /**
+   * The Lighthouse version of a page's daily item on a scan day: the version; null when there is no
+   * such item or its version is known not to be known; undefined when the item has not been filled
+   * yet (no version field), so the caller can wait for the fill instead of taking "not known".
+   */
+  async scanItemVersion(scanId: string, url: string, strategy: Strategy): Promise<string | null | undefined> {
+    const item = await findOne<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, url, strategy, kind: 'scan' }, { projection: { lighthouseVersion: 1 } });
+    if (!item) return null;
+    return item.lighthouseVersion === undefined ? undefined : item.lighthouseVersion;
   }
 }
