@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { validateTargetUrl } from '../psiClient.js';
 import type { DailyScan } from './daily-scan.js';
-import { istDate } from './rules.js';
+import { istDate, pauseNote } from './rules.js';
 import type { ScanItem, ScanPage } from './scan-store.js';
 
 const settingsBody = z
@@ -63,6 +63,10 @@ function itemView(item: ScanItem | undefined, issue: { issueNumber: number; issu
     verdict: item.verdict ?? null,
     baselineScore: item.baseline?.score ?? null,
     delta: item.delta,
+    lighthouseVersion: item.lighthouseVersion ?? null,
+    // Why the 10 point rule did not compare this day (too few days on a new Lighthouse version, or a
+    // baseline on another version), in words for the view; null when it did.
+    pauseNote: item.baseline ? pauseNote(item.baseline, item) : null,
     drop: item.drop,
     confirmed: item.confirmed ?? null,
     confirmStatus: confirm?.status ?? null,

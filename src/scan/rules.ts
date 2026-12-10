@@ -41,6 +41,11 @@ export interface ItemMetrics {
   fcp: number | null;
   speedIndex: number | null;
   verdict: Verdict;
+  /**
+   * The Lighthouse version PSI used. PSI picks it, not the caller, and a new version can move
+   * scores by itself. Null or missing: not known (a day saved before versions were stored).
+   */
+  lighthouseVersion?: string | null;
 }
 
 /** What a day is compared with: the medians of the last 7 finished days, and the verdict most of those days had. */
@@ -60,6 +65,19 @@ export interface Baseline {
   /** The newest baseline day's report, linked from the issue. */
   reportId: string | null;
   days: number;
+  /**
+   * The Lighthouse version the baseline was built for: the day being judged. Null: not known,
+   * and the score is compared as before versions were stored. Missing on baselines saved before.
+   */
+  lighthouseVersion?: string | null;
+  /**
+   * False while that version has fewer than BASELINE_MIN_DAYS days: the 10 point rule is
+   * paused, and `score` is from earlier versions, shown but not compared. The PASS to FAIL
+   * rule stays on. Missing on baselines saved before: on.
+   */
+  scoreRule?: boolean;
+  /** Days on that version among the baseline days. */
+  versionDays?: number;
 }
 
 /** Days the baseline reads, and the fewest it needs before any drop is checked. */
@@ -80,39 +98,156 @@ function median(values: number[]): number | null {
 }
 
 /**
- * The baseline from earlier finished days, newest first. Null below
- * BASELINE_MIN_DAYS: with fewer days a drop is not checked.
+ * The part of a Lighthouse version that can move scores: major and minor ("13.7.0" → "13.7").
+ * A patch release (13.7.0 to 13.7.1) fixes bugs and comes every few weeks; treating it as a new
+ * version would turn the 10 point rule off on every page for days each time. A version that is
+ * not in that form is kept whole.
  */
-export function baselineOf(history: Array<ItemMetrics & { reportId?: string | null }>): Baseline | null {
+export function versionKey(version: string): string {
+  const match = /^(\d+)\.(\d+)(?:\.\d+)?/.exec(version);
+  return match ? `${match[1]}.${match[2]}` : version;
+}
+
+/**
+ * Two Lighthouse versions match when their major and minor parts are equal (a patch release
+ * does not count), or when either is not known (as before versions were stored).
+ */
+export function sameVersion(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !a || !b || versionKey(a) === versionKey(b);
+}
+
+/**
+ * Stands for the version of an open issue's frozen baseline when it is not known. It matches no
+ * real version (a measured day never carries it: "unknown" from PSI is stored as null), only an
+ * unknown day.
+ */
+export const UNKNOWN_VERSION = 'unknown';
+
+/**
+ * An open issue's frozen baseline, as the day is judged against it. With no known version (its
+ * report was gone or unreadable at the fill, or PSI named none on the day it opened), it could be
+ * on any version, so it must not match a day on a known one: that would compare scores across
+ * versions and could close the issue only because a new version scores higher. As for days in
+ * baselineOf, an unknown version counts as another version, never as this one.
+ *
+ * Only a version filled as not known (null) is unknown. A missing one (undefined) means the fill
+ * has not reached the issue yet: it is left as it is, and the caller does not judge the issue
+ * until it has been filled.
+ */
+export function frozenBaseline<T extends Pick<Baseline, 'lighthouseVersion'>>(baseline: T): T {
+  return baseline.lighthouseVersion === null ? { ...baseline, lighthouseVersion: UNKNOWN_VERSION } : baseline;
+}
+
+/**
+ * The baseline from earlier finished days, newest first, for a day measured on `version`. Null
+ * below BASELINE_MIN_DAYS: with fewer days a drop is not checked.
+ *
+ * The verdict reads the last BASELINE_DAYS days of every version, so a page that turns from
+ * PASS to FAIL on a new Lighthouse version is still a drop. The score and metrics read only the
+ * days on `version`: a new version can move scores by itself. With fewer than BASELINE_MIN_DAYS
+ * such days the 10 point rule is paused (`scoreRule: false`) rather than comparing across
+ * versions, and rather than starting a fresh baseline from 1 or 2 days, which would make a
+ * real drop on those days the new normal.
+ *
+ * When `version` is known, only days known to be on it count: a day of unknown version (saved
+ * before versions were stored and not filled yet, or whose report is gone) could be on any
+ * version, and enough of them would switch the 10 point rule back on across a real update. They
+ * still count for the verdict. When `version` is not known (PSI did not say), every day counts,
+ * as before versions were stored.
+ */
+export function baselineOf(history: Array<ItemMetrics & { reportId?: string | null }>, version: string | null = null): Baseline | null {
   const days = history.slice(0, BASELINE_DAYS);
   if (days.length < BASELINE_MIN_DAYS) return null;
+  const onVersion = version ? days.filter((day) => Boolean(day.lighthouseVersion) && sameVersion(day.lighthouseVersion, version)) : days;
+  const scoreRule = onVersion.length >= BASELINE_MIN_DAYS;
+  // Paused: the score still shows in the issue and the view, from every baseline day.
+  const scoreDays = scoreRule ? onVersion : days;
   const of = (key: 'lcp' | 'tbt' | 'cls' | 'fcp' | 'speedIndex') =>
-    median(days.map((day) => day[key]).filter((value): value is number => typeof value === 'number'));
+    median(scoreDays.map((day) => day[key]).filter((value): value is number => typeof value === 'number'));
   return {
-    score: median(days.map((day) => day.score))!,
+    score: median(scoreDays.map((day) => day.score))!,
     lcp: of('lcp'),
     tbt: of('tbt'),
     cls: of('cls'),
     fcp: of('fcp'),
     speedIndex: of('speedIndex'),
     verdict: days.filter((day) => day.verdict === 'PASS').length > days.length / 2 ? 'PASS' : 'FAIL',
-    reportId: days[0]!.reportId ?? null,
+    // The newest day the score comes from, so the linked report is on the same version as the score shown.
+    reportId: scoreDays[0]!.reportId ?? null,
     days: days.length,
+    lighthouseVersion: version || null,
+    scoreRule,
+    versionDays: onVersion.length,
   };
 }
 
-/** A drop: the verdict goes from PASS to FAIL, or the score is DROP_POINTS or more under the baseline. */
-export function isDrop(baseline: Pick<Baseline, 'score' | 'verdict'>, today: Pick<ItemMetrics, 'score' | 'verdict'>): boolean {
+type Judged = Pick<Baseline, 'score' | 'verdict' | 'lighthouseVersion' | 'scoreRule'>;
+type Day = Pick<ItemMetrics, 'score' | 'verdict' | 'lighthouseVersion'>;
+
+/**
+ * Why the 10 point rule cannot compare this day's score with the baseline's, or null when it can.
+ * - `new-version`: the baseline was built for this day's version when that version had fewer
+ *   than BASELINE_MIN_DAYS days. A day's own baseline is built again each day, so this ends once
+ *   the days exist; an open issue's frozen baseline keeps it until the issue closes.
+ * - `other-version`: the day is on another version than the baseline was built for: a frozen
+ *   issue baseline after a Lighthouse update, or a second run PSI served on another version.
+ */
+export function pauseReason(
+  baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule'>,
+  today: Pick<ItemMetrics, 'lighthouseVersion'>,
+): 'new-version' | 'other-version' | null {
+  if (!sameVersion(baseline.lighthouseVersion, today.lighthouseVersion)) return 'other-version';
+  if (baseline.scoreRule === false) return 'new-version';
+  return null;
+}
+
+/** Whether the 10 point rule may compare this day's score with the baseline's (see pauseReason). */
+export function scoreComparable(baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule'>, today: Pick<ItemMetrics, 'lighthouseVersion'>): boolean {
+  return pauseReason(baseline, today) === null;
+}
+
+/** What opened a perf issue: the verdict turning from PASS to FAIL, or the score falling DROP_POINTS. */
+export type DropKind = 'verdict' | 'score';
+
+/**
+ * The kind of a confirmed drop. `verdict` only when both runs of the day turned from PASS to FAIL
+ * and neither also fell DROP_POINTS under a comparable baseline score: a page that went from 92
+ * PASS to 50 FAIL is a score drop too, and passing again at 60 must not count as fixed.
+ */
+export function dropKind(
+  baseline: Pick<Baseline, 'verdict' | 'score' | 'lighthouseVersion' | 'scoreRule'>,
+  runs: Array<Pick<ItemMetrics, 'verdict' | 'score' | 'lighthouseVersion'>>,
+): DropKind {
+  const verdictTurned = baseline.verdict === 'PASS' && runs.every((run) => run.verdict === 'FAIL');
+  const scoreFell = runs.some((run) => scoreComparable(baseline, run) && run.score <= baseline.score - DROP_POINTS);
+  return verdictTurned && !scoreFell ? 'verdict' : 'score';
+}
+
+/**
+ * A drop: the verdict goes from PASS to FAIL, or the score is DROP_POINTS or more under the
+ * baseline. The second rule only when the scores are comparable (see scoreComparable).
+ */
+export function isDrop(baseline: Judged, today: Day): boolean {
   if (baseline.verdict === 'PASS' && today.verdict === 'FAIL') return true;
+  if (!scoreComparable(baseline, today)) return false;
   return today.score <= baseline.score - DROP_POINTS;
 }
 
 /**
  * Back at the baseline: the score within RECOVERY_POINTS of it, and the verdict not turned
  * from PASS to FAIL. Stricter than "not a drop", so an issue does not close at 9 points down.
+ *
+ * When the scores are not comparable (a Lighthouse update since the issue opened), only an
+ * issue opened by the verdict can be judged, by the verdict: PASS again is good, FAIL is not.
+ * An issue opened by the score (or of unknown kind, saved before kinds were stored) cannot:
+ * a PASS day says nothing about a score that fell while the page still passed. The result is
+ * then null: the day is not judged. The caller writes nothing to the count for it; since it is
+ * not a good day, the "in a row" rule starts a run again from the next good day, as after a day
+ * with no result.
  */
-export function isRecovered(baseline: Pick<Baseline, 'score' | 'verdict'>, today: Pick<ItemMetrics, 'score' | 'verdict'>): boolean {
+export function isRecovered(baseline: Judged, today: Day, openedBy: DropKind | null = null): boolean | null {
   if (baseline.verdict === 'PASS' && today.verdict === 'FAIL') return false;
+  if (!scoreComparable(baseline, today)) return openedBy === 'verdict' && baseline.verdict === 'PASS' ? true : null;
   return today.score >= baseline.score - RECOVERY_POINTS;
 }
 
@@ -128,7 +263,14 @@ export function pathOf(url: string): string {
 
 const round = (value: number) => Math.round(value);
 
-export function issueTitle(url: string, strategy: Strategy, baseline: Pick<Baseline, 'score'>, today: Pick<ItemMetrics, 'score'>): string {
+export function issueTitle(
+  url: string,
+  strategy: Strategy,
+  baseline: Pick<Baseline, 'score' | 'lighthouseVersion' | 'scoreRule'>,
+  today: Pick<ItemMetrics, 'score' | 'lighthouseVersion'>,
+): string {
+  // Scores from different Lighthouse versions are not a drop: the title names the verdict change, which is.
+  if (!scoreComparable(baseline, today)) return `Speed drop: ${pathOf(url)} (${strategy}), PASS to FAIL on ${lighthouseName(today.lighthouseVersion)}`;
   return `Speed drop: ${pathOf(url)} (${strategy}), score ${round(baseline.score)} to ${round(today.score)}`;
 }
 
@@ -147,6 +289,33 @@ function metricsTable(baseline: Baseline, today: ItemMetrics): string {
     ['Speed Index', ms(baseline.speedIndex), ms(today.speedIndex)],
   ];
   return ['| | Baseline | Today |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.join(' | ')} |`)].join('\n');
+}
+
+/** "Lighthouse 13.7.0", or "an unknown Lighthouse version". */
+function lighthouseName(version: string | null | undefined): string {
+  return version && version !== UNKNOWN_VERSION ? `Lighthouse ${version}` : 'an unknown Lighthouse version';
+}
+
+/** Why the 10 point rule did not compare this day, in words for the issue and the view; null when it did. */
+export function pauseNote(baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule' | 'versionDays'>, today: Pick<ItemMetrics, 'lighthouseVersion'>): string | null {
+  const reason = pauseReason(baseline, today);
+  if (reason === 'new-version') {
+    const days = baseline.versionDays ?? 0;
+    // Worded for both a day's own baseline and an open issue's frozen one: it says how the baseline was
+    // built, not when the pause ends, which for a frozen baseline is only when the issue closes.
+    return `This baseline was built when ${lighthouseName(baseline.lighthouseVersion)} had ${days} scan day${days === 1 ? '' : 's'} (fewer than ${BASELINE_MIN_DAYS}), so the 10 point rule does not compare against it. Its score is from earlier versions and is shown only.`;
+  }
+  if (reason === 'other-version') {
+    return `This day is on ${lighthouseName(today.lighthouseVersion)} and the baseline is on ${lighthouseName(baseline.lighthouseVersion)}. Scores do not compare across versions, so the 10 point rule is off for this comparison.`;
+  }
+  return null;
+}
+
+/** The issue's line on the Lighthouse version, and on the 10 point rule when it is paused. */
+export function versionNote(baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule' | 'versionDays'>, today: Pick<ItemMetrics, 'lighthouseVersion'>): string {
+  const measured = `Measured on ${lighthouseName(today.lighthouseVersion)}.`;
+  const paused = pauseNote(baseline, today);
+  return paused ? `${measured} ${paused} This drop is the verdict turning from PASS to FAIL.` : measured;
 }
 
 /** The UI link of a report. */
@@ -173,7 +342,9 @@ export function issueBody(options: {
   return [
     `The daily scan found a speed drop on ${url} (${strategy}), and a second run the same day confirmed it.`,
     '',
-    `Baseline: the median of the last ${baseline.days} scanned days. Each day is the median of 10 PSI runs.`,
+    baselineSentence(baseline),
+    '',
+    versionNote(baseline, today),
     '',
     metricsTable(baseline, today),
     '',
@@ -181,6 +352,42 @@ export function issueBody(options: {
     '',
     `This issue closes by itself after ${RECOVERY_DAYS} days in a row back at the baseline. A later failing day adds no comment.`,
   ].join('\n');
+}
+
+/**
+ * Posted once per version when a day on another Lighthouse version cannot be judged against an
+ * issue: scores do not compare across versions, and the verdict alone cannot show the drop is
+ * fixed. Worded as "while": PSI may still be rolling the version out, and days back on the
+ * baseline's version are judged as before and can close the issue.
+ */
+export function versionChangeComment(baseline: Pick<Baseline, 'lighthouseVersion'>, version: string): string {
+  // A baseline of unknown version matches no measured day, so no later day can be judged by score: say that plainly.
+  if (!baseline.lighthouseVersion || baseline.lighthouseVersion === UNKNOWN_VERSION) {
+    return [
+      `PSI measured this page on Lighthouse ${version}; the Lighthouse version of this issue's baseline is not known (PSI did not name it, or its report could not be read).`,
+      'Scores are not compared across versions, and the verdict alone cannot show that this drop is fixed, so the scan cannot tell a recovery and this issue does not close by itself.',
+      'Close it by hand once the page is fine: the next drop check then builds a baseline on the current version.',
+    ].join('\n\n');
+  }
+  return [
+    `PSI measured this page on Lighthouse ${version}; this issue's baseline is from ${lighthouseName(baseline.lighthouseVersion)}.`,
+    'Scores do not compare across versions, and the verdict alone cannot show that this drop is fixed. So while PSI measures this page on another version than the baseline, the scan cannot tell a recovery, and this issue does not close by itself. Days back on the baseline\'s version are judged as before.',
+    'If PSI stays on the new version, close this issue by hand once the page is fine: the next drop check then builds a baseline on the new version.',
+  ].join('\n\n');
+}
+
+/**
+ * Which days the baseline's score and its verdict come from. After a Lighthouse update they can
+ * differ: the score reads only the days on the current version (versionDays), the verdict every
+ * baseline day (days).
+ */
+export function baselineSentence(baseline: Pick<Baseline, 'days' | 'scoreRule' | 'versionDays' | 'lighthouseVersion'>): string {
+  const runs = 'Each day is the median of 10 PSI runs.';
+  const versionDays = baseline.versionDays ?? baseline.days;
+  if (baseline.scoreRule !== false && versionDays < baseline.days) {
+    return `Baseline: the score is the median of the last ${versionDays} scanned days on ${lighthouseName(baseline.lighthouseVersion)}; the verdict is the one most of the last ${baseline.days} scanned days had, on any version. ${runs}`;
+  }
+  return `Baseline: the median of the last ${baseline.days} scanned days. ${runs}`;
 }
 
 export function recoveryComment(baseline: Baseline, today: ItemMetrics, scanId: string, reportUrl: string): string {
@@ -191,4 +398,38 @@ export function recoveryComment(baseline: Baseline, today: ItemMetrics, scanId: 
     '',
     `- Latest report: ${reportUrl}`,
   ].join('\n');
+}
+
+/**
+ * The recovery comment for an issue judged back by its verdict alone, because its score could not be
+ * compared (see pauseReason): the good days were on another Lighthouse version than the baseline, or
+ * the baseline was built while the 10 point rule was paused. No score table is shown, since it would
+ * set scores side by side that are not comparable; only the verdict and the latest report.
+ */
+export function recoveryCommentByVerdict(
+  baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule'>,
+  today: Pick<ItemMetrics, 'lighthouseVersion'>,
+  scanId: string,
+  reportUrl: string,
+): string {
+  const why =
+    pauseReason(baseline, today) === 'new-version'
+      ? `The baseline was built while ${lighthouseName(baseline.lighthouseVersion)} had fewer than ${BASELINE_MIN_DAYS} scan days, so its score is not compared`
+      : `The baseline is on ${lighthouseName(baseline.lighthouseVersion)}, and scores do not compare across versions`;
+  return [
+    `PASS again for ${RECOVERY_DAYS} days in a row on ${lighthouseName(today.lighthouseVersion)} (latest: ${scanId}). Closing.`,
+    '',
+    `${why}. This drop was the verdict turning from PASS to FAIL, so it was judged by the verdict alone, and no score table is shown.`,
+    '',
+    `- Latest report: ${reportUrl}`,
+  ].join('\n');
+}
+
+/**
+ * The recovery comment when the close is retried on a day that was not judged (another Lighthouse
+ * version): it names the last good day, and shows no table, since this day's numbers are not
+ * comparable with the baseline and the good day's are not kept.
+ */
+export function recoveryCommentWithoutTable(lastGoodScanId: string | null): string {
+  return `Back at the baseline for ${RECOVERY_DAYS} days in a row${lastGoodScanId ? ` (latest: ${lastGoodScanId})` : ''}. Closing.`;
 }

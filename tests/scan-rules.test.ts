@@ -1,9 +1,31 @@
 /** The daily scan's rules and GitHub client, with no database (#20). */
 import { describe, expect, it } from 'vitest';
 import { buildServer } from '../src/server.js';
-import { FileStore } from '../src/report-store.js';
+import { FileStore, type ReportStore } from '../src/report-store.js';
+import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
+import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
 import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
-import { baselineOf, isDrop, isRecovered, issueBody, issueTitle, istDate, istTime, previousDay, type ItemMetrics } from '../src/scan/rules.js';
+import {
+  baselineOf,
+  baselineSentence,
+  dropKind,
+  frozenBaseline,
+  isDrop,
+  isRecovered,
+  issueBody,
+  issueTitle,
+  istDate,
+  istTime,
+  pauseNote,
+  previousDay,
+  recoveryCommentByVerdict,
+  recoveryCommentWithoutTable,
+  sameVersion,
+  scoreComparable,
+  versionChangeComment,
+  versionKey,
+  type ItemMetrics,
+} from '../src/scan/rules.js';
 
 const day = (score: number, verdict: 'PASS' | 'FAIL' = 'PASS', reportId = `r${score}`): ItemMetrics & { reportId: string } => ({
   score,
@@ -95,6 +117,195 @@ describe('a recovery', () => {
   });
 });
 
+describe('a Lighthouse version change (item 6)', () => {
+  const on = (version: string | null, score: number, verdict: 'PASS' | 'FAIL' = 'PASS') => ({ ...day(score, verdict), lighthouseVersion: version });
+  const oldDays = [90, 91, 89, 90, 92, 90, 91].map((score) => on('13.6.0', score));
+
+  it('pauses only the 10 point rule until the new version has 3 days', () => {
+    const baseline = baselineOf(oldDays, '13.7.0')!;
+    expect(baseline).toMatchObject({ lighthouseVersion: '13.7.0', scoreRule: false, versionDays: 0, verdict: 'PASS', score: 90 });
+    // 15 points down on the new version, still PASS: not a drop.
+    expect(isDrop(baseline, on('13.7.0', 75))).toBe(false);
+    // PASS to FAIL still is.
+    expect(isDrop(baseline, on('13.7.0', 75, 'FAIL'))).toBe(true);
+  });
+
+  it('compares scores again once 3 days exist on the new version, against those days only', () => {
+    const history = [on('13.7.0', 76), on('13.7.0', 78), on('13.7.0', 77), ...oldDays];
+    const baseline = baselineOf(history, '13.7.0')!;
+    expect(baseline).toMatchObject({ scoreRule: true, versionDays: 3, score: 77, days: 7 });
+    expect(isDrop(baseline, on('13.7.0', 66))).toBe(true);
+    expect(isDrop(baseline, on('13.7.0', 70))).toBe(false);
+  });
+
+  it('keeps the old behaviour when a version is not known', () => {
+    // A day PSI did not name: every day counts, as before versions were stored.
+    expect(baselineOf(oldDays, null)).toMatchObject({ scoreRule: true, lighthouseVersion: null });
+    // A baseline saved before this change (no version, no scoreRule) compares scores as before.
+    expect(isDrop({ score: 90, verdict: 'PASS' }, on('13.7.0', 80))).toBe(true);
+  });
+
+  it('does not let days of unknown version switch the 10 point rule on for a known version (review 3 #5)', () => {
+    // 5 days whose reports are gone (version unknown) and 2 on 13.6: today on 13.7 has no day known to be on it.
+    const history = [on(null, 90), on(null, 91), on(null, 89), on(null, 90), on(null, 92), on('13.6.0', 90), on('13.6.0', 91)];
+    const baseline = baselineOf(history, '13.7.0')!;
+    expect(baseline).toMatchObject({ scoreRule: false, versionDays: 0, verdict: 'PASS' });
+    expect(isDrop(baseline, on('13.7.0', 75))).toBe(false);
+    expect(isDrop(baseline, on('13.7.0', 75, 'FAIL'))).toBe(true);
+    // Unknown days still count for the verdict.
+    expect(baselineOf([on(null, 90, 'FAIL'), on(null, 90, 'FAIL'), on('13.7.0', 90)], '13.7.0')!.verdict).toBe('FAIL');
+  });
+
+  it('does not compare an open issue baseline of unknown version with a day on a known version (verify A)', () => {
+    // A legacy issue baseline: no version (report gone or unreadable at the fill), no scoreRule.
+    const legacy = { score: 70, verdict: 'PASS' as const, lighthouseVersion: null };
+    const frozen = frozenBaseline(legacy);
+    expect(frozen.lighthouseVersion).toBe('unknown');
+    // A new version scores 8 higher by itself: not a recovery, and not compared by score at all.
+    expect(scoreComparable(frozen, on('13.7.0', 78))).toBe(false);
+    expect(isRecovered(frozen, on('13.7.0', 78), 'score')).toBeNull();
+    expect(isRecovered(frozen, on('13.7.0', 78), null)).toBeNull();
+    // An issue opened by the verdict is still judged by it.
+    expect(isRecovered(frozen, on('13.7.0', 78), 'verdict')).toBe(true);
+    expect(isDrop(frozen, on('13.7.0', 40))).toBe(false);
+    // A day PSI named no version for is compared as before.
+    expect(scoreComparable(frozen, on(null, 78))).toBe(true);
+    // A known baseline is left as it is.
+    const known = baselineOf(oldDays, '13.6.0')!;
+    expect(frozenBaseline(known)).toBe(known);
+    // The wording says "unknown", not "Lighthouse unknown".
+    expect(pauseNote(frozen, on('13.7.0', 78))).toContain('the baseline is on an unknown Lighthouse version');
+  });
+
+  it('says which days the baseline score and verdict come from when they differ (review 5 #4)', () => {
+    // 7 baseline days, 3 on 13.7.0: the score is from those 3, the verdict from all 7.
+    const history = [on('13.7.0', 76), on('13.7.0', 78), on('13.7.0', 77), ...oldDays.slice(0, 4)];
+    const sentence = baselineSentence(baselineOf(history, '13.7.0')!);
+    expect(sentence).toContain('the score is the median of the last 3 scanned days on Lighthouse 13.7.0');
+    expect(sentence).toContain('most of the last 7 scanned days had');
+    // All on one version, or the rule paused (score from every day): the plain sentence.
+    expect(baselineSentence(baselineOf(oldDays, '13.6.0')!)).toBe('Baseline: the median of the last 7 scanned days. Each day is the median of 10 PSI runs.');
+    expect(baselineSentence(baselineOf(oldDays, '13.7.0')!)).toBe('Baseline: the median of the last 7 scanned days. Each day is the median of 10 PSI runs.');
+    // A baseline saved before versions were stored.
+    expect(baselineSentence({ days: 5 })).toBe('Baseline: the median of the last 5 scanned days. Each day is the median of 10 PSI runs.');
+  });
+
+  it('words the version comment for a baseline of unknown version without promising days back on it (review 5 #2)', () => {
+    for (const baseline of [{ lighthouseVersion: null }, { lighthouseVersion: 'unknown' }]) {
+      const comment = versionChangeComment(baseline, '13.7.0');
+      expect(comment).toContain("the Lighthouse version of this issue's baseline is not known");
+      expect(comment).toContain('this issue does not close by itself');
+      expect(comment).not.toContain("Days back on the baseline's version");
+      expect(comment).not.toContain('Lighthouse unknown');
+    }
+    expect(versionChangeComment({ lighthouseVersion: '13.6.0' }, '13.7.0')).toContain("Days back on the baseline's version are judged as before");
+  });
+
+  it('words a recovery judged by the verdict alone without a score table, for each reason (verify 5 #5)', () => {
+    // Good days on 13.7.0 against a baseline on 13.6.0.
+    const other = recoveryCommentByVerdict(baselineOf(oldDays, '13.6.0')!, on('13.7.0', 60), '2026-12-12', 'https://ui.test/#/report/r');
+    expect(other).toContain('PASS again for 2 days in a row on Lighthouse 13.7.0 (latest: 2026-12-12). Closing.');
+    expect(other).toContain('The baseline is on Lighthouse 13.6.0, and scores do not compare across versions');
+    expect(other).not.toContain('| Score |');
+    expect(other).toContain('- Latest report: https://ui.test/#/report/r');
+    // A baseline built while the 10 point rule was paused, on the same version.
+    const paused = recoveryCommentByVerdict(baselineOf(oldDays, '13.7.0')!, on('13.7.0', 60), '2026-12-12', 'https://ui.test/#/report/r');
+    expect(paused).toContain('The baseline was built while Lighthouse 13.7.0 had fewer than 3 scan days, so its score is not compared');
+    expect(paused).not.toContain('across versions');
+  });
+
+  it('closes on a day that was not judged with a recovery comment that has no table (review 5 #3)', () => {
+    expect(recoveryCommentWithoutTable('2026-12-09')).toBe('Back at the baseline for 2 days in a row (latest: 2026-12-09). Closing.');
+    expect(recoveryCommentWithoutTable(null)).toBe('Back at the baseline for 2 days in a row. Closing.');
+    // An issue baseline the fill has not reached yet is left as it is, not made "unknown" (review 5 #1).
+    const unfilled = { score: 70, verdict: 'PASS' as const };
+    expect(frozenBaseline(unfilled)).toBe(unfilled);
+  });
+
+  it('links the baseline report from a day on the version the score comes from (review 3 #6)', () => {
+    const history = [{ ...on('13.6.0', 60), reportId: 'r-old' }, on('13.7.0', 90), on('13.7.0', 91), { ...on('13.7.0', 89), reportId: 'r-x' }];
+    expect(baselineOf(history, '13.7.0')).toMatchObject({ scoreRule: true, reportId: 'r90' });
+    // Paused: the score is from every day, so the newest day is linked.
+    expect(baselineOf(history, '14.0.0')).toMatchObject({ scoreRule: false, reportId: 'r-old' });
+  });
+
+  it('across versions, judges only an issue the verdict opened, by the verdict; a score issue waits (review #1)', () => {
+    const pass = baselineOf(oldDays, '13.6.0')!;
+    // Opened by PASS to FAIL: PASS again is good, FAIL is not.
+    expect(isRecovered(pass, on('13.7.0', 60), 'verdict')).toBe(true);
+    expect(isRecovered(pass, on('13.7.0', 95, 'FAIL'), 'verdict')).toBe(false);
+    // Opened by the score while the page still passed: a PASS day says nothing, so the day counts neither way.
+    expect(isRecovered(pass, on('13.7.0', 75), 'score')).toBeNull();
+    // Unknown kind (an issue opened before kinds were stored): waits, as a score issue does.
+    expect(isRecovered(pass, on('13.7.0', 75))).toBeNull();
+    // FAIL turning up still resets the count whatever opened it.
+    expect(isRecovered(pass, on('13.7.0', 95, 'FAIL'), 'score')).toBe(false);
+    const fail = baselineOf(oldDays.map((d) => ({ ...d, verdict: 'FAIL' as const })), '13.6.0')!;
+    expect(isRecovered(fail, on('13.7.0', 95, 'FAIL'), 'score')).toBeNull();
+    // Same version: the score decides, as before, whatever opened it.
+    expect(isRecovered(pass, on('13.6.0', 75), 'score')).toBe(false);
+    expect(isRecovered(pass, on('13.6.0', 88), 'score')).toBe(true);
+    expect(isRecovered(fail, on('13.6.0', 80, 'FAIL'))).toBe(false);
+    const comment = versionChangeComment(pass, '13.7.0');
+    expect(comment).toContain('Lighthouse 13.7.0');
+    expect(comment).toContain('Lighthouse 13.6.0');
+    expect(comment).not.toContain('already FAIL');
+  });
+
+  it('records a drop as a verdict drop only when both runs turned from PASS to FAIL and the score did not also fall', () => {
+    const pass = baselineOf(oldDays, '13.6.0')!; // score 90, PASS
+    expect(dropKind(pass, [on('13.6.0', 85, 'FAIL'), on('13.6.0', 86, 'FAIL')])).toBe('verdict');
+    expect(dropKind(pass, [on('13.6.0', 85, 'FAIL'), on('13.6.0', 86)])).toBe('score');
+    expect(dropKind(pass, [on('13.6.0', 75), on('13.6.0', 76)])).toBe('score');
+    expect(dropKind({ ...pass, verdict: 'FAIL' }, [on('13.6.0', 85, 'FAIL'), on('13.6.0', 86, 'FAIL')])).toBe('score');
+    // Review 2 #2: 90 PASS to 50 FAIL is a score drop too, so passing again at 60 after an update is not "fixed".
+    expect(dropKind(pass, [on('13.6.0', 50, 'FAIL'), on('13.6.0', 52, 'FAIL')])).toBe('score');
+    // With the 10 point rule paused (new version), only the verdict could have opened it.
+    expect(dropKind(baselineOf(oldDays, '13.7.0')!, [on('13.7.0', 50, 'FAIL'), on('13.7.0', 52, 'FAIL')])).toBe('verdict');
+  });
+
+  it('treats only a major or minor change as a new Lighthouse version, not a patch (review 2 #1)', () => {
+    expect(versionKey('13.7.0')).toBe('13.7');
+    expect(versionKey('13.7.1')).toBe('13.7');
+    expect(versionKey('weird')).toBe('weird');
+    expect(sameVersion('13.7.0', '13.7.1')).toBe(true);
+    expect(sameVersion('13.6.0', '13.7.0')).toBe(false);
+    expect(sameVersion('12.7.0', '13.7.0')).toBe(false);
+    // A patch release keeps the 10 point rule on: 3 days on 13.7.0 are 3 days on 13.7.1.
+    const history = [on('13.7.0', 90), on('13.7.0', 91), on('13.7.0', 89)];
+    const baseline = baselineOf(history, '13.7.1')!;
+    expect(baseline).toMatchObject({ scoreRule: true, versionDays: 3 });
+    expect(isDrop(baseline, on('13.7.1', 75))).toBe(true);
+  });
+
+  it('titles a drop by the verdict when scores cannot be compared, by the score when they can (review #2)', () => {
+    expect(issueTitle('https://www.guvi.in/x', 'mobile', baselineOf(oldDays, '13.7.0')!, on('13.7.0', 85, 'FAIL'))).toBe(
+      'Speed drop: /x (mobile), PASS to FAIL on Lighthouse 13.7.0',
+    );
+    expect(issueTitle('https://www.guvi.in/x', 'mobile', baselineOf(oldDays, '13.6.0')!, on('13.6.0', 70, 'FAIL'))).toBe(
+      'Speed drop: /x (mobile), score 90 to 70',
+    );
+  });
+
+  it('names the version in the issue, and says why the 10 point rule is off in each case (review #3)', () => {
+    const options = { url: 'https://www.guvi.in/', strategy: 'mobile' as const, scanId: '2026-12-10', todayReportId: 't', confirmReportId: 'c', publicUrl: 'https://ui.test' };
+    const on13 = issueBody({ ...options, baseline: baselineOf(oldDays, '13.6.0')!, today: on('13.6.0', 70, 'FAIL') });
+    expect(on13).toContain('Measured on Lighthouse 13.6.0.');
+    expect(on13).not.toContain('paused');
+    // Too few days on the new version.
+    const paused = issueBody({ ...options, baseline: baselineOf(oldDays, '13.7.0')!, today: on('13.7.0', 70, 'FAIL') });
+    expect(paused).toContain('Measured on Lighthouse 13.7.0.');
+    expect(paused).toContain('This baseline was built when Lighthouse 13.7.0 had 0 scan days (fewer than 3), so the 10 point rule does not compare against it');
+    // Worded for an open issue's frozen baseline too, which keeps it until the issue closes: no promise of when it ends (verify B).
+    expect(paused).not.toContain('until');
+    // A full baseline on 13.6.0 and a day on 13.7.0 (a second run PSI served on the new version): no "only 7 days".
+    const other = issueBody({ ...options, baseline: baselineOf(oldDays, '13.6.0')!, today: on('13.7.0', 70, 'FAIL') });
+    expect(other).toContain('This day is on Lighthouse 13.7.0 and the baseline is on Lighthouse 13.6.0');
+    expect(other).not.toContain('only 7 days');
+    expect(pauseNote(baselineOf(oldDays, '13.6.0')!, on('13.6.0', 70))).toBeNull();
+  });
+});
+
 describe('the issue text', () => {
   it('names the path, strategy and scores, and links both reports', () => {
     const baseline = baselineOf([day(92), day(90), day(91)])!;
@@ -118,6 +329,284 @@ describe('the issue text', () => {
     expect(body).toContain('https://pagespeed.example/#/report/today-id');
     expect(body).toContain('https://pagespeed.example/#/report/confirm-id');
     expect(body).toContain('https://pagespeed.example/#/report/r92');
+  });
+});
+
+describe('the start-up version fill (review 2 #3)', () => {
+  it('holds back judging a day until the fill has finished', async () => {
+    const calls: string[] = [];
+    // A store that only records which call came first: record() reads the open issue before anything else.
+    const store = new Proxy({}, { get: (_target, name) => async () => (calls.push(String(name)), name === 'history' ? [] : null) }) as unknown as ScanStore;
+    const scan = new DailyScan({ store, reports: {} as ReportStore, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn() {} } });
+    let finishFill!: () => void;
+    (scan as unknown as { firstFill: Promise<void> }).firstFill = new Promise<void>((resolve) => (finishFill = resolve));
+    const item = { kind: 'scan', scanId: '2026-12-10', url: 'https://www.guvi.in/', strategy: 'mobile', order: 0 } as ScanItem;
+    const recording = scan.record(item, { reportId: 'r', metrics: { ...day(80), lighthouseVersion: '13.7.0' } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toEqual([]);
+    finishFill();
+    await recording;
+    expect(calls[0]).toBe('openIssue');
+  });
+
+  it('passes over an unreadable report without writing null, and tries the fill again on the next tick (review 3 #1, #2)', async () => {
+    const written: Array<[string, string | null]> = [];
+    let reads = 0;
+    const items = [
+      { _id: 'a', reportId: 'ok' },
+      { _id: 'b', reportId: 'broken' },
+      { _id: 'c', reportId: 'gone' },
+    ];
+    const store = {
+      settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      run: async () => null,
+      activeScanId: async () => null,
+      // Paged by id: only items after the last one seen, and only those still unfilled.
+      itemsWithoutVersion: async (_limit: number, after?: string) =>
+        items.filter((item) => (!after || item._id > after) && !written.some(([id]) => id === item._id)),
+      setItemVersion: async (id: string, version: string | null) => void written.push([id, version]),
+      issuesWithoutVersion: async () => [],
+    } as unknown as ScanStore;
+    const reports = {
+      loadReport: async (id: string) => {
+        reads++;
+        if (id === 'broken' && reads < 4) throw new Error('connection dropped');
+        return id === 'gone' ? null : { lighthouseVersion: '13.7.0' };
+      },
+    } as unknown as ReportStore;
+    const warnings: string[] = [];
+    const scan = new DailyScan({ store, reports, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn: (m: string) => void warnings.push(m) } });
+    scan.wake = () => undefined;
+    scan.start();
+    scan.stop();
+    await (scan as unknown as { lastFill: Promise<void> }).lastFill;
+    // The unreadable one is left unfilled (not null), the rest filled; a missing report is null.
+    expect(written).toEqual([
+      ['a', '13.7.0'],
+      ['c', null],
+    ]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('1 saved report could not be read');
+    // The next tick tries again, and the report reads this time.
+    await scan.tick();
+    await (scan as unknown as { lastFill: Promise<void> }).lastFill;
+    expect(written).toContainEqual(['b', '13.7.0']);
+    // Done: a later tick starts no fill.
+    const before = reads;
+    await scan.tick();
+    await (scan as unknown as { lastFill: Promise<void> }).lastFill;
+    expect(reads).toBe(before);
+  });
+
+  it('fills a report that can never be read as unknown at once, instead of retrying it every minute (verify D)', async () => {
+    const written: Array<[string, string | null]> = [];
+    let reads = 0;
+    const items = [
+      { _id: 'a', reportId: 'corrupt' },
+      { _id: 'b', reportId: 'bad/id' },
+    ];
+    const store = {
+      settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      run: async () => null,
+      activeScanId: async () => null,
+      itemsWithoutVersion: async (_limit: number, after?: string) =>
+        items.filter((item) => (!after || item._id > after) && !written.some(([id]) => id === item._id)),
+      setItemVersion: async (id: string, version: string | null) => void written.push([id, version]),
+      issuesWithoutVersion: async () => [],
+    } as unknown as ScanStore;
+    const reports = {
+      loadReport: async (id: string) => {
+        reads++;
+        // As the MongoDB store fails on a truncated report, and the file store on a bad id.
+        if (id === 'corrupt') return JSON.parse('{"lighthouseVersion": "13.');
+        throw new Error(`invalid reportId: ${id}`);
+      },
+    } as unknown as ReportStore;
+    const warnings: string[] = [];
+    const scan = new DailyScan({ store, reports, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn: (m: string) => void warnings.push(m) } });
+    scan.wake = () => undefined;
+    scan.start();
+    scan.stop();
+    await (scan as unknown as { lastFill: Promise<void> }).lastFill;
+    expect(written).toEqual([
+      ['a', null],
+      ['b', null],
+    ]);
+    expect(warnings).toEqual([expect.stringContaining('2 saved reports could not be read (corrupt, a bad id, or failing 5 times in a row)')]);
+    // Finished: the next tick does not read them again.
+    await scan.tick();
+    await (scan as unknown as { lastFill: Promise<void> }).lastFill;
+    expect(reads).toBe(2);
+  });
+
+  it("files a day under its median run's Lighthouse version, not the first run's (review 4 #3)", () => {
+    // A rollout day: run 1 on 13.6.0, the median run (whose score is the day's) on 13.7.0.
+    expect(reportVersion({ lighthouseVersion: '13.6.0', environment: { lighthouseVersion: '13.7.0' } })).toBe('13.7.0');
+    // A report saved before the median run's environment was stored: the report's own version.
+    expect(reportVersion({ lighthouseVersion: '13.6.0' })).toBe('13.6.0');
+    // "unknown" from PSI is not a version, at either level.
+    expect(reportVersion({ lighthouseVersion: '13.6.0', environment: { lighthouseVersion: 'unknown' } })).toBe('13.6.0');
+    expect(reportVersion({ lighthouseVersion: 'unknown', environment: { lighthouseVersion: 'unknown' } })).toBeNull();
+  });
+
+  it('tells a read error no retry can fix from one that may pass', () => {
+    expect(isPermanentReadError(new SyntaxError('Unexpected end of JSON input'))).toBe(true);
+    expect(isPermanentReadError(new Error('invalid reportId: a/b'))).toBe(true);
+    expect(isPermanentReadError(new Error('connection 3 to 127.0.0.1:27017 closed'))).toBe(false);
+    expect(isPermanentReadError('timeout')).toBe(false);
+  });
+
+  /** A fake store for the fill alone, and a DailyScan on a clock the test moves. */
+  function fillRig(loadReport: (id: string) => Promise<unknown>) {
+    const written: Array<[string, string | null]> = [];
+    const items = [{ _id: 'a', reportId: 'r-a' }];
+    const store = {
+      settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      run: async () => null,
+      activeScanId: async () => null,
+      itemsWithoutVersion: async (_limit: number, after?: string) =>
+        items.filter((item) => (!after || item._id > after) && !written.some(([id]) => id === item._id)),
+      setItemVersion: async (id: string, version: string | null) => void written.push([id, version]),
+      issuesWithoutVersion: async () => [],
+      // record() reads these; a day with no open issue and no history is enough.
+      openIssue: async () => null,
+      history: async () => [],
+      finishItem: async () => true,
+    } as unknown as ScanStore;
+    let clock = new Date('2026-12-10T02:00:00Z');
+    const scan = new DailyScan({
+      store,
+      reports: { loadReport } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log: { info() {}, warn() {} },
+      now: () => clock,
+    });
+    scan.wake = () => undefined;
+    const fields = scan as unknown as { firstFill: Promise<void>; lastFill: Promise<void> };
+    return { scan, written, items, fields, setClock: (next: Date) => (clock = next) };
+  }
+
+  it("does not hold up a save for a retry pass, only for the first one (review 5 #6)", async () => {
+    let pass = 0;
+    let releaseRetry!: () => void;
+    const { scan, fields } = fillRig(async () => {
+      pass++;
+      if (pass === 1) throw new Error('connection dropped');
+      // The retry hangs until the test lets it go.
+      await new Promise<void>((resolve) => (releaseRetry = resolve));
+      return { lighthouseVersion: '13.7.0' };
+    });
+    scan.start();
+    scan.stop();
+    await fields.firstFill;
+    await scan.tick(); // starts the retry, which hangs
+    const item = { kind: 'scan', scanId: '2026-12-10', url: 'https://www.guvi.in/', strategy: 'mobile', order: 0 } as ScanItem;
+    let saved = false;
+    const recording = scan.record(item, { reportId: 'r', metrics: { ...day(80), lighthouseVersion: '13.7.0' } }).then(() => (saved = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(saved).toBe(true);
+    releaseRetry();
+    await recording;
+    await fields.lastFill;
+  });
+
+  it(`gives up on a report that keeps failing after ${MAX_READ_TRIES} passes, and fills its day as unknown (review 5 #6)`, async () => {
+    let reads = 0;
+    const { scan, written, fields } = fillRig(async () => {
+      reads++;
+      throw new Error('connection dropped');
+    });
+    scan.start();
+    scan.stop();
+    await fields.lastFill;
+    for (let pass = 2; pass <= MAX_READ_TRIES; pass++) {
+      expect(written).toEqual([]);
+      await scan.tick();
+      await fields.lastFill;
+    }
+    expect(reads).toBe(MAX_READ_TRIES);
+    expect(written).toEqual([['a', null]]);
+    // Done: no further passes today.
+    await scan.tick();
+    await fields.lastFill;
+    expect(reads).toBe(MAX_READ_TRIES);
+  });
+
+  it('leaves an issue unfilled while the day it opened on is not filled yet, instead of writing "not known" (verify 5 #1)', async () => {
+    const issueWrites: Array<string | null> = [];
+    let openDay: string | null | undefined = undefined; // the opening day's item: not filled yet
+    const store = {
+      settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      run: async () => null,
+      activeScanId: async () => null,
+      itemsWithoutVersion: async () => [],
+      // A legacy issue: no version field on its baseline yet, and its baseline report is gone.
+      issuesWithoutVersion: async () =>
+        issueWrites.length ? [] : [{ _id: 'i', url: 'https://www.guvi.in/', strategy: 'mobile', openScanId: '2026-12-08', baseline: { reportId: 'gone' } }],
+      setIssueVersion: async (_id: string, version: string | null) => void issueWrites.push(version),
+      scanItemVersion: async () => openDay,
+    } as unknown as ScanStore;
+    const warnings: string[] = [];
+    const scan = new DailyScan({
+      store,
+      reports: { loadReport: async () => null } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log: { info() {}, warn: (m: string) => void warnings.push(m) },
+    });
+    scan.wake = () => undefined;
+    const fields = scan as unknown as { lastFill: Promise<void> };
+    scan.start();
+    scan.stop();
+    await fields.lastFill;
+    // Not written as null: the pass fails instead, so the next tick tries again.
+    expect(issueWrites).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining('could not fill Lighthouse versions')]);
+    // The opening day is filled meanwhile: the next pass takes its version.
+    openDay = '13.6.0';
+    await scan.tick();
+    await fields.lastFill;
+    expect(issueWrites).toEqual(['13.6.0']);
+  });
+
+  it('writes "not known" for an issue only when neither its report nor its opening day gives a version', async () => {
+    const issueWrites: Array<string | null> = [];
+    const store = {
+      settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      run: async () => null,
+      activeScanId: async () => null,
+      itemsWithoutVersion: async () => [],
+      issuesWithoutVersion: async () =>
+        issueWrites.length ? [] : [{ _id: 'i', url: 'https://www.guvi.in/', strategy: 'mobile', openScanId: '2026-12-08', baseline: { reportId: 'gone' } }],
+      setIssueVersion: async (_id: string, version: string | null) => void issueWrites.push(version),
+      // The opening day is filled, and PSI named no version for it.
+      scanItemVersion: async () => null,
+    } as unknown as ScanStore;
+    const scan = new DailyScan({ store, reports: { loadReport: async () => null } as unknown as ReportStore, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn() {} } });
+    expect(await scan.fillVersions()).toBe(1);
+    expect(issueWrites).toEqual([null]);
+  });
+
+  it('runs one more fill pass on a new day, for days saved without a version since (review 5 #5)', async () => {
+    const { scan, written, items, fields, setClock } = fillRig(async () => ({ lighthouseVersion: '13.7.0' }));
+    scan.start();
+    scan.stop();
+    await fields.lastFill;
+    expect(written).toEqual([['a', '13.7.0']]);
+    // A process on older code saves a day without a version; the same day, no pass runs.
+    items.push({ _id: 'b', reportId: 'r-b' });
+    await scan.tick();
+    await fields.lastFill;
+    expect(written).toHaveLength(1);
+    // The next India day, one pass fills it.
+    setClock(new Date('2026-12-11T02:00:00Z'));
+    await scan.tick();
+    await fields.lastFill;
+    expect(written).toEqual([
+      ['a', '13.7.0'],
+      ['b', '13.7.0'],
+    ]);
   });
 });
 
