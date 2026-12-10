@@ -526,7 +526,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(item).toMatchObject({ url, status: 'done', tries: 1, drop: false, baseline: null });
     expect(item!.score).toBeGreaterThan(0);
     expect(['PASS', 'FAIL']).toContain(item!.verdict);
-    expect(await new FileStore(dir).loadReport(item!.reportId!)).not.toBeNull();
+    const report = await new FileStore(dir).loadReport(item!.reportId!);
+    expect(report).not.toBeNull();
+    // The real path for the version (item 6): a real PSI response (Lighthouse 13.6.0) through runReport carries
+    // the median run's version in the saved report, and the scan files the day under it.
+    expect(report!.environment.lighthouseVersion).toBe('13.6.0');
+    expect(item!.lighthouseVersion).toBe('13.6.0');
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });
 
