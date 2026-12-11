@@ -6,6 +6,7 @@
 import { ObjectId, type Filter } from 'mongodb';
 import { atomicUpsert, claimOne, count, find, findOne, getDBName, insert, insertMany, update } from '../db/mongo.js';
 import type { IndexSpec } from '../db/mongo-store.js';
+import { PSI_CALLS_COLLECTION } from '../psi-calls.js';
 import type { Strategy } from '../types.js';
 import { judgedGood, LAST_GOOD_LOOKBACK_DAYS, nextDay, type Baseline, type DropKind, type ItemMetrics } from './rules.js';
 
@@ -17,7 +18,29 @@ export const SCAN_COLLECTIONS = {
   issues: 'perfIssues',
   /** One record a day for a late scan's alert issue. Keyed by `_id`, so it needs no index of its own. */
   alerts: 'scanAlerts',
+  /** One record a week for the weekly digest issue (item 8). Keyed by `_id` too. */
+  digests: 'scanDigests',
 } as const;
+
+/**
+ * The weekly digest of one week (item 8). `_id` is `digest-<monday>` (the IST Monday it opens on), so two
+ * ticks or two processes can never open two digests for one week, with no index to add first.
+ */
+export interface ScanDigest {
+  _id: string;
+  monday: string;
+  /** "2026-W51", for reading the record. */
+  isoWeek: string;
+  /** `opening`: claimed, the GitHub issue not opened yet (or its open failed and the claim was given back). */
+  state: 'opening' | 'open' | 'closed';
+  claimedAt: Date;
+  issueNumber: number | null;
+  issueUrl: string | null;
+  openedAt: Date | null;
+  closedAt: Date | null;
+}
+
+const digestId = (monday: string) => `digest-${monday}`;
 
 /**
  * The alert for one scan day that was not finished in time. `_id` is `stall-<scanId>`: MongoDB keeps
@@ -406,6 +429,87 @@ export class ScanStore {
       { claimedAt: now },
     );
     return retaken.matchedCount === 1;
+  }
+
+  /** The digest record of a week, or null before it is claimed. */
+  digest(monday: string): Promise<ScanDigest | null> {
+    return findOne<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday) });
+  }
+
+  /** Claims the right to open a week's digest: as claimAlert, for the week's record. */
+  async claimDigest(monday: string, week: string, now: Date, leaseMs: number): Promise<boolean> {
+    try {
+      const inserted = await atomicUpsert<ScanDigest>(
+        this.db,
+        SCAN_COLLECTIONS.digests,
+        { _id: digestId(monday) },
+        { monday, isoWeek: week, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
+      );
+      if (inserted.upsertedCount === 1) return true;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
+      return false;
+    }
+    const retaken = await update<ScanDigest>(
+      this.db,
+      SCAN_COLLECTIONS.digests,
+      { _id: digestId(monday), state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } },
+      { claimedAt: now },
+    );
+    return retaken.matchedCount === 1;
+  }
+
+  async releaseDigest(monday: string): Promise<void> {
+    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { claimedAt: new Date(0) });
+  }
+
+  async markDigestOpen(monday: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
+    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  }
+
+  async markDigestClosed(monday: string, now: Date): Promise<void> {
+    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'open' }, { state: 'closed', closedAt: now });
+  }
+
+  /** Digests whose issue is open on GitHub, oldest week first. */
+  openDigests(): Promise<ScanDigest[]> {
+    return find<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { state: 'open' }, { sort: { monday: 1 } });
+  }
+
+  /** The newest digest before `monday` that opened an issue. */
+  async lastDigestBefore(monday: string): Promise<ScanDigest | null> {
+    const [last] = await find<ScanDigest>(
+      this.db,
+      SCAN_COLLECTIONS.digests,
+      { monday: { $lt: monday }, issueNumber: { $ne: null } } as Filter<ScanDigest>,
+      { sort: { monday: -1 }, limit: 1 },
+    );
+    return last ?? null;
+  }
+
+  /**
+   * What a digest reads (item 8), between two scan days: the runs, the finished daily items (scanId and
+   * status lead the { scanId, status } index), the late-scan alerts and the PSI calls counted. Perf issues
+   * opened or closed between two times, and all those open now. The issues and alerts collections hold a
+   * few documents a week, so they are read without an index of their own.
+   */
+  async digestReads(days: { from: string; to: string; itemsFrom: string }, times: { start: Date; end: Date }) {
+    const issue = { projection: { issueNumber: 1, issueUrl: 1, url: 1, strategy: 1, openScanId: 1 } };
+    const [runs, items, opened, closed, open, alerts, calls] = await Promise.all([
+      find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $gte: days.from, $lte: days.to } } as Filter<ScanRun>, { projection: { scanId: 1, status: 1, total: 1 } }),
+      find<ScanItem>(
+        this.db,
+        SCAN_COLLECTIONS.items,
+        { scanId: { $gte: days.itemsFrom, $lte: days.to }, status: 'done', kind: 'scan' } as Filter<ScanItem>,
+        { projection: { scanId: 1, url: 1, strategy: 1, group: 1, verdict: 1 } },
+      ),
+      find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { openedAt: { $gte: times.start, $lt: times.end } } as Filter<PerfIssue>, issue),
+      find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { closedAt: { $gte: times.start, $lt: times.end } } as Filter<PerfIssue>, issue),
+      find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open' }, issue),
+      find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { scanId: { $gte: days.from, $lte: days.to }, issueNumber: { $ne: null } } as Filter<ScanAlert>),
+      find<{ _id: string; calls: number }>(this.db, PSI_CALLS_COLLECTION, { _id: { $gte: days.from, $lte: days.to } }),
+    ]);
+    return { runs, items, opened, closed, open, alerts, calls };
   }
 
   /** Gives back a claim whose issue could not be opened, so the next tick tries again. */

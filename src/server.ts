@@ -733,6 +733,7 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
             log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
             stallAfterHours: stallHours.hours,
             onPsiCall: () => psiCalls.count(),
+            psiDailyQuota: quota.value,
           });
       if (stallHours.warning) console.warn(`psi-api: ${stallHours.warning}`);
       const app = buildServer({ store, scan, scanOffReason, psiCalls, psiDailyQuota: quota.value });

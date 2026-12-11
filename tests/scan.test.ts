@@ -18,6 +18,7 @@ import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import type { IssueClient } from '../src/scan/github.js';
 import { istDate, nextDay, type ItemMetrics } from '../src/scan/rules.js';
+import { addDays, isoWeek, weekMonday } from '../src/scan/digest.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -586,8 +587,9 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     let closeFailures = 2;
     class FlakyClose extends FakeIssues {
       override async open(title: string, body: string, labels: string[], assignees?: string[]) {
-        await super.open(title, body, labels, assignees);
-        return { number: own, url: `https://github.com/test/psi-api/issues/${own}` };
+        const opened = await super.open(title, body, labels, assignees);
+        // The late-scan alert only: any other issue the ticks open (a weekly digest) keeps its usual number.
+        return labels.includes('scan-stalled') ? { number: own, url: `https://github.com/test/psi-api/issues/${own}` } : opened;
       }
       override async close(number: number) {
         if (number === own && closeFailures > 0) {
@@ -615,6 +617,87 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.closed.filter((number) => number === own)).toHaveLength(1);
     expect(issues.comments.filter((comment) => comment.number === own)).toHaveLength(1);
     expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
+  /** Moves the test clock to the next Monday (or keeps it, on a Monday), same time of day. */
+  const toMonday = () => {
+    while (weekMonday(clock) !== istDate(clock)) clock = new Date(clock.getTime() + DAY);
+    return istDate(clock);
+  };
+
+  it('opens one weekly digest after Monday\'s scan, assigned to the owner, and closes last week\'s when the next opens (item 8)', async () => {
+    const url = await onlyPage('digest');
+    const issues = new FakeIssues('perf-owner');
+    const scan = scanWith(issues);
+    // The week before: Monday M passes. This week: passes twice, then fails on Thursday (a confirmed drop, a perf issue).
+    const m = toMonday();
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 91);
+    await scanDay(scan, 1, 89);
+    const dropDay = await scanDay(scan, 1, 40, 40, 'FAIL');
+    const drops = issues.opened.filter((opened) => opened.labels.includes('perf-drop'));
+    expect(drops).toHaveLength(1);
+    // Switched on before next Monday's scan time (no tick until then). Monday, 07:30 IST: its scan runs (failing
+    // again) and finishes, and the next tick opens the digest.
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+    const monday = await scanDay(scan, 4, 40, 40, 'FAIL');
+    expect(monday).toBe(addDays(m, 7));
+    await scan.tick();
+    const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    expect(digests()).toHaveLength(1);
+    const [digest] = digests();
+    expect(digest).toMatchObject({ title: `Weekly scan digest: ${addDays(m, 1)} to ${monday}`, assignees: ['perf-owner'] });
+    expect(digest!.body).toContain('| A | mobile | 0 | 1 | -1 |');
+    expect(digest!.body).toContain(`Failing now, passing the week before: ${new URL(url).pathname} (mobile).`);
+    expect(digest!.body).toContain(`${new URL(url).pathname} (mobile), drop on ${dropDay}`);
+    expect(digest!.body).toContain('**PSI calls:** not counted in these 7 days.');
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: isoWeek(monday) });
+    const first = 100 + issues.opened.indexOf(digest!) + 1;
+    // One a week: later ticks that week open no other.
+    clock = new Date(clock.getTime() + 2 * DAY);
+    await scan.tick();
+    expect(digests()).toHaveLength(1);
+    // The Monday after: its digest opens and links last week's, which closes.
+    const next = await scanDay(scan, 5, 40, 40, 'FAIL');
+    expect(weekMonday(clock)).toBe(next);
+    await scan.tick();
+    expect(digests()).toHaveLength(2);
+    expect(digests()[1]!.body).toContain(`- Last week's digest: #${first}, closed now.`);
+    expect(issues.closed).toContain(first);
+    expect(await store.digest(monday)).toMatchObject({ state: 'closed' });
+  });
+
+  it('waits for Monday\'s scan or its late-scan deadline, and only logs, once, with the issue flow off (item 8)', async () => {
+    await onlyPage('digest-off');
+    // No page on: Monday has no scan at all.
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    const monday = toMonday();
+    // Switched on the day before.
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', new Date(clock.getTime() - DAY));
+    const scan = scanWith(null);
+    const due = () => logs.filter((line) => line.startsWith(`daily scan: the weekly digest for ${addDays(monday, -6)} to ${monday} is due`));
+    // 07:30: no scan, but the deadline (10:00) is still ahead.
+    await scan.tick();
+    expect(due()).toEqual([]);
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    await scan.tick();
+    expect(due()).toHaveLength(1);
+    expect(due()[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set), so no digest opens');
+    expect(await store.digest(monday)).toBeNull();
+  });
+
+  it('opens no digest for a week the scan was switched on after Monday\'s scan time (item 8)', async () => {
+    await onlyPage('digest-late-on');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    const monday = toMonday();
+    // Switched on Wednesday: Monday's deadline is long past, but this week gets no digest.
+    clock = new Date(clock.getTime() + 2 * DAY);
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+    const issues = new FakeIssues();
+    await scanWith(issues).tick();
+    expect(issues.opened.filter((opened) => opened.labels.includes('scan-digest'))).toEqual([]);
+    expect(await store.digest(monday)).toBeNull();
   });
 
   it('records when the scan is switched on only on the switch from off to on, also on a first save (code review #5)', async () => {

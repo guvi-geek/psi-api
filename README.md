@@ -1222,6 +1222,12 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 - While an issue is open, each day is compared with the baseline frozen when it opened, so failing days cannot pull the baseline down and fake a recovery. After 2 days in a row back at it (within 5 points, and the verdict not turned from PASS to FAIL), the server comments with the numbers and closes the issue. A page turned off while its issue is open keeps its row in the view.
 - Without `GITHUB_ISSUES_TOKEN` the issue flow is off: the scan runs and the view shows drops, and the log says the flow is off. If GitHub refuses the `perf-drop` label, the issue opens without it; create the label once in the repository.
 
+**Weekly digest** (item 8)
+
+- Each Monday, once that day's scan is done (or once its late-scan deadline has passed without it), the server opens one issue in `GITHUB_ISSUES_REPO` with the label `scan-digest`, assigned to `GITHUB_ISSUES_ASSIGNEE`: `Weekly scan digest: <Tuesday> to <Monday>`, the 7 scan days up to that Monday.
+- It says how many of the 7 days' scans finished; pages passing and failing by group and strategy, each page counted once by its latest result, with the change from the 7 days before; the pages that turned from passing to failing or back, and those with no result; the perf issues opened and closed in those days, and those open now; the late-scan alerts of those days; and the PSI calls counted per day against `PSI_DAILY_QUOTA`.
+- One a week: the week's record (`scanDigests`, `_id` `digest-<Monday>`) is claimed before GitHub is called. Last week's digest closes when this week's opens. A server down on Monday opens it when it is back, that week. With the scan off no digest opens, and a week it was switched on after Monday's scan time has none (its first digest is the next Monday's); without `GITHUB_ISSUES_TOKEN` the log says once a week that it is due.
+
 **Pages**
 
 `npm run db:seed-scan-pages` adds the 19 pages (13 in Group A, stable; 6 in Group B, campaigns). It only adds, so it is safe to run again. In the view you add a page, set its group and turn a page off; a page is never deleted. Each month SEO replaces Group B there; the view shows the date of the last Group B change. Changes record who made them from Cloudflare Access's `Cf-Access-Authenticated-User-Email` header (`local` without it).
@@ -1235,6 +1241,7 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 | `scanRuns` | scan day: `scanId` (unique IST date), status, start, end, counts |
 | `scanItems` | page and strategy in a scan, and each confirming run: the queue fields, the report id, score with its lowest and highest run, LCP, TBT, CLS, FCP, Speed Index, verdict, baseline and drop |
 | `perfIssues` | open or closed drop issue: page, strategy, issue number, state, the frozen baseline |
+| `scanDigests` | week's digest (item 8): `_id` `digest-<Monday>`, `monday`, `isoWeek`, state, issue number and link, opened and closed times. Keyed by `_id`: no index to add |
 
 `npm run db:indexes` creates their indexes. Without them the server still starts, with the daily scan off and a log line saying so; the `/scan` routes then answer 503.
 

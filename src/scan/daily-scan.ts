@@ -41,7 +41,9 @@ import {
   type ChangesWindow,
   type ItemMetrics,
 } from './rules.js';
-import type { PageGroup, ScanItem, ScanRun, ScanStore } from './scan-store.js';
+import type { PageGroup, ScanItem, ScanRun, ScanSettings, ScanStore } from './scan-store.js';
+import { DIGEST_LABEL, digestBody, digestDays, digestTitle, isoWeek, weekMonday, type DigestIssue } from './digest.js';
+import { DEFAULT_PSI_DAILY_QUOTA } from '../psi-calls.js';
 
 export const TICK_MS = 60 * 1000;
 export const LEASE_MS = 10 * 60 * 1000;
@@ -78,6 +80,8 @@ export interface DailyScanOptions {
   sleepImpl?: (ms: number) => Promise<void>;
   /** Called once for each HTTP request sent to PSI (item 7: the server's daily count). */
   onPsiCall?: () => void;
+  /** The daily PSI quota the weekly digest names (PSI_DAILY_QUOTA). Defaults to DEFAULT_PSI_DAILY_QUOTA. */
+  psiDailyQuota?: number;
   /** This process's lease token. */
   owner?: string;
   /** Hours after the scan time by which the scan should be done; past them a late scan opens an alert issue. Default STALL_AFTER_HOURS. */
@@ -134,6 +138,8 @@ export class DailyScan {
   private noPagesLogged: string | null = null;
   /** The day a late scan was last logged with the issue flow off, so a tick a minute does not repeat it. */
   private stallLogged: string | null = null;
+  /** The Monday whose due digest was logged as not opening (flow off), so it logs once a week. */
+  private digestLogged: string | null = null;
   private timer: NodeJS.Timeout | null = null;
   /**
    * The first version fill pass after start (see fillVersions), which record() waits for. Later
@@ -336,7 +342,107 @@ export class DailyScan {
     }
     // Caught here too: a GitHub or store error in the alert must not stop the worker's wake-up.
     await this.checkStalled(now, settings).catch((error) => this.options.log.warn(`daily scan: late-scan check failed: ${messageOf(error)}`));
+    await this.checkDigest(now, settings).catch((error) => this.options.log.warn(`daily scan: weekly digest failed: ${messageOf(error)}`));
     this.wake();
+  }
+
+  /**
+   * The weekly digest (item 8). Last week's digest issue closes as soon as this week's is open, and a failed
+   * close is tried again each tick. With the scan on, it opens this week's
+   * digest once Monday's scan is done, or once Monday's late-scan deadline has passed without it. A server down
+   * on Monday opens it when it is back, that week. A week the scan was switched on after Monday's scan time has none. One a week: the week's record is claimed before GitHub is called.
+   */
+  private async checkDigest(now: Date, settings: Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies' | 'enabledAt'>): Promise<void> {
+    const { store, issues, log } = this.options;
+    if (issues) await this.closeOldDigests(issues, now);
+    if (!settings.enabled) return;
+    const monday = weekMonday(now);
+    const scanTime = stallDeadline(monday, settings.timeIst, 0).getTime();
+    if (now.getTime() < scanTime) return;
+    // Switched on after Monday's scan time: this week was not scanned from its start, so its first digest is
+    // next Monday's, not one opened at once over days the scan was off.
+    if (settings.enabledAt && new Date(settings.enabledAt).getTime() > scanTime) return;
+    const run = await store.run(monday);
+    const finished = run !== null && run.total > 0 && run.status !== 'running';
+    const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
+    if (!finished && now.getTime() < stallDeadline(monday, settings.timeIst, hours).getTime()) return;
+    const record = await store.digest(monday);
+    if (record && record.state !== 'opening') return;
+    if (!issues) {
+      if (this.digestLogged !== monday) {
+        this.digestLogged = monday;
+        log.info(`daily scan: the weekly digest for ${digestDays(monday).from} to ${monday} is due; the perf issue flow is off (${this.issuesOffReason}), so no digest opens`);
+      }
+      return;
+    }
+    if (!(await store.claimDigest(monday, isoWeek(monday), now, ALERT_CLAIM_MS))) return;
+    let opened: { number: number; url: string; assigned?: boolean };
+    try {
+      const body = digestBody(await this.digestData(monday, now, settings), this.options.publicUrl);
+      opened = await issues.open(digestTitle(monday), body, [DIGEST_LABEL], issues.assignee ? [issues.assignee] : []);
+    } catch (error) {
+      await store.releaseDigest(monday).catch(() => undefined);
+      log.warn(`daily scan: could not open the weekly digest for ${monday}: ${messageOf(error)}`);
+      return;
+    }
+    if (opened.assigned === false) log.warn(`daily scan: weekly digest #${opened.number} opened without its owner ${issues.assignee}`);
+    // The issue exists on GitHub now: record it, tried twice, so a lost record does not leave a second one opening.
+    const save = () => store.markDigestOpen(monday, opened.number, opened.url, now);
+    try {
+      await save().catch(() => save());
+      log.info(`daily scan: opened weekly digest #${opened.number} for ${digestDays(monday).from} to ${monday}`);
+    } catch (error) {
+      log.warn(`daily scan: opened weekly digest #${opened.number} but could not record it (${messageOf(error)}); close last week's by hand`);
+      return;
+    }
+    // Last week's closes now that this one is open.
+    await this.closeOldDigests(issues, now);
+  }
+
+  /**
+   * Once this week's digest is open, closes the open digests of earlier weeks (last week's, or one whose close
+   * failed). Until this week's opens, last week's stays open. A close that fails is tried again on the next tick.
+   */
+  private async closeOldDigests(issues: IssueClient, now: Date): Promise<void> {
+    const { store, log } = this.options;
+    const open = await store.openDigests();
+    const monday = weekMonday(now);
+    if (!open.some((digest) => digest.monday === monday)) return;
+    for (const digest of open.filter((digest) => digest.monday < monday)) {
+      try {
+        await issues.close(digest.issueNumber!);
+        await store.markDigestClosed(digest.monday, now);
+        log.info(`daily scan: closed the weekly digest #${digest.issueNumber} of ${digest.monday}`);
+      } catch (error) {
+        log.warn(`daily scan: could not close the weekly digest #${digest.issueNumber} of ${digest.monday}: ${messageOf(error)}`);
+      }
+    }
+  }
+
+  /** What a week's digest says: read from the scan's collections, the perf issues and the PSI call count. */
+  private async digestData(monday: string, now: Date, settings: Pick<ScanSettings, 'strategies'>) {
+    const { store } = this.options;
+    const days = digestDays(monday);
+    const start = new Date(Date.parse(`${days.from}T00:00:00+05:30`));
+    const [reads, pages, previous] = await Promise.all([
+      store.digestReads({ from: days.from, to: days.to, itemsFrom: days.previousFrom }, { start, end: now }),
+      store.pages(),
+      store.lastDigestBefore(monday),
+    ]);
+    const issue = (doc: DigestIssue): DigestIssue => ({ issueNumber: doc.issueNumber, issueUrl: doc.issueUrl, url: doc.url, strategy: doc.strategy, openScanId: doc.openScanId });
+    return {
+      monday,
+      runs: reads.runs.map((run) => ({ scanId: run.scanId, status: run.status, total: run.total })),
+      items: reads.items.map((item) => ({ scanId: item.scanId, url: item.url, strategy: item.strategy, group: item.group, verdict: item.verdict ?? null })),
+      expected: pages.filter((page) => page.active).flatMap((page) => settings.strategies.map((strategy) => ({ url: page.url, strategy, group: page.group }))),
+      issuesOpened: reads.opened.map(issue),
+      issuesClosed: reads.closed.map(issue),
+      issuesOpen: reads.open.map(issue),
+      alerts: reads.alerts.map((alert) => ({ scanId: alert.scanId, issueNumber: alert.issueNumber!, issueUrl: alert.issueUrl ?? '', state: alert.state })),
+      psiCalls: reads.calls.length > 0 ? reads.calls.map((day) => ({ day: day._id, calls: day.calls })) : null,
+      psiDailyQuota: this.options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA,
+      previousDigest: previous?.issueNumber ?? null,
+    };
   }
 
   /**
