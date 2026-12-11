@@ -515,7 +515,10 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const quiet = scanWith(null);
     await quiet.tick();
     await quiet.tick();
-    expect(logs.filter((line) => line.includes(`daily scan ${scanId}: the scan is not done 3 hours after its scan time`))).toHaveLength(1);
+    const late = logs.filter((line) => line.includes(`daily scan ${scanId}: the scan is not done 3 hours after its scan time`));
+    expect(late).toHaveLength(1);
+    // It names why the flow is off (here no token; a malformed GITHUB_ISSUES_REPO is named as itself).
+    expect(late[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)');
   });
 
   it('assigns a drop issue to the owner and links the website changes from the last good day (item 1)', async () => {

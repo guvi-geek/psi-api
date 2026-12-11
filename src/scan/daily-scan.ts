@@ -372,7 +372,7 @@ export class DailyScan {
     if (!issues) {
       if (this.stallLogged !== day) {
         this.stallLogged = day;
-        log.warn(`daily scan ${day}: the scan is not done ${hours} hours after its scan time; the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set), so no alert opens`);
+        log.warn(`daily scan ${day}: the scan is not done ${hours} hours after its scan time; the perf issue flow is off (${this.issuesOffReason}), so no alert opens`);
       }
       return;
     }
