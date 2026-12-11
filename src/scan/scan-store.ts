@@ -15,7 +15,28 @@ export const SCAN_COLLECTIONS = {
   runs: 'scanRuns',
   items: 'scanItems',
   issues: 'perfIssues',
+  /** One record a day for a late scan's alert issue. Keyed by `_id`, so it needs no index of its own. */
+  alerts: 'scanAlerts',
 } as const;
+
+/**
+ * The alert for one scan day that was not finished in time. `_id` is `stall-<scanId>`: MongoDB keeps
+ * `_id` unique, so two ticks or two processes can never open two alerts for one day, without an index
+ * that `npm run db:indexes` would have to add first.
+ */
+export interface ScanAlert {
+  _id: string;
+  scanId: string;
+  /** `opening`: claimed, the GitHub issue not opened yet (or its open failed and the claim was given back). */
+  state: 'opening' | 'open' | 'closed';
+  claimedAt: Date;
+  issueNumber: number | null;
+  issueUrl: string | null;
+  openedAt: Date | null;
+  closedAt: Date | null;
+}
+
+const alertId = (scanId: string) => `stall-${scanId}`;
 
 /** Created by `npm run db:indexes`; without them the server starts with the daily scan off. */
 export const SCAN_INDEXES: IndexSpec[] = [
@@ -308,6 +329,65 @@ export class ScanStore {
   /** Gives back the repair claim after a failed repair, so the next tick tries again. */
   async releaseRepair(scanId: string): Promise<void> {
     await update<ScanRun & { repairedAt: Date | null }>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { repairedAt: null });
+  }
+
+  /**
+   * Claims the right to open the late-scan alert of a day. True for one caller only: the first to
+   * insert the day's record, or a later one when the record is still `opening` and its claim is older
+   * than `leaseMs` (the holder crashed, or gave the claim back after a failed open).
+   */
+  async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+    try {
+      const inserted = await atomicUpsert<ScanAlert>(
+        this.db,
+        SCAN_COLLECTIONS.alerts,
+        { _id: alertId(scanId) },
+        { scanId, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
+      );
+      if (inserted.upsertedCount === 1) return true;
+    } catch (error) {
+      // Two inserts at once: the other one won.
+      if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
+      return false;
+    }
+    const retaken = await update<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      { _id: alertId(scanId), state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } },
+      { claimedAt: now },
+    );
+    return retaken.matchedCount === 1;
+  }
+
+  /** Gives back a claim whose issue could not be opened, so the next tick tries again. */
+  async releaseAlert(scanId: string): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { claimedAt: new Date(0) });
+  }
+
+  async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  }
+
+  async markAlertClosed(scanId: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { state: 'closed', closedAt: now });
+  }
+
+  /** Alerts whose issue is open on GitHub. */
+  openAlerts(): Promise<ScanAlert[]> {
+    return find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { state: 'open' }, { sort: { scanId: 1 } });
+  }
+
+  /** How far a scan has got: its daily items by state, and the one that has been running longest. */
+  async progress(scanId: string): Promise<{ done: number; failed: number; waiting: number; oldestRunning: Pick<ScanItem, 'url' | 'strategy' | 'startedAt' | 'leaseUntil'> | null }> {
+    const of = (status: ItemStatus | ItemStatus[]) =>
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: Array.isArray(status) ? { $in: status } : status } as Filter<ScanItem>);
+    const [done, failed, waiting, running] = await Promise.all([
+      of('done'),
+      of('failed'),
+      of(['queued', 'running']),
+      find<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'running' }, { sort: { startedAt: 1 }, limit: 1, projection: { url: 1, strategy: 1, startedAt: 1, leaseUntil: 1 } }),
+    ]);
+    return { done, failed, waiting, oldestRunning: running[0] ?? null };
   }
 
   /**

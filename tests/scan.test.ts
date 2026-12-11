@@ -410,6 +410,71 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await app.close();
   });
 
+  /** The scan switched on at 07:00 IST. The test clock starts at 07:30 IST. */
+  const scanOn = () => store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+  const HOUR = 3600 * 1000;
+
+  it('opens one alert for a scan stalled past its deadline, assigned to the owner, and closes it when the scan finishes (item 4)', async () => {
+    await onlyPage('stalled');
+    await scanOn();
+    const issues = new FakeIssues('perf-owner');
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // 10:30 IST: past 07:00 + 3 hours, and the item is still queued.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine()).toHaveLength(1);
+    expect(mine()[0]).toMatchObject({ title: `Daily scan late: ${scanId} stuck at 0 of 1 items`, labels: ['scan-stalled'], assignees: ['perf-owner'] });
+    expect(mine()[0]!.body).toContain('has 0 of 1 items done, 0 failed, 1 still queued or running');
+    // One a day: the next tick opens no second alert.
+    await scan.tick();
+    expect(mine()).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(scanId);
+    // The scan finishes: the next tick comments and closes the alert.
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      await scan.record(item, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    }
+    await store.finishRunIfDone(scanId, clock);
+    await scan.tick();
+    expect(issues.comments.find((comment) => comment.body.startsWith(`The scan for ${scanId} finished`))?.body).toContain('1 done, 0 failed. Closing.');
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
+  it('opens a "did not start" alert for a day with no page on, and closes it once the day has passed (item 4)', async () => {
+    await onlyPage('not-started');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    // The next day: no scan ever ran for it, so its alert closes.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
+  });
+
+  it('opens no alert with the scan off, and only logs once with the issue flow off (item 4)', async () => {
+    await onlyPage('stall-off');
+    const issues = new FakeIssues();
+    const off = scanWith(issues);
+    const { scanId } = await off.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await off.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+    // On, but no GitHub token: one warning for the day, not one a minute.
+    await scanOn();
+    const quiet = scanWith(null);
+    await quiet.tick();
+    await quiet.tick();
+    expect(logs.filter((line) => line.includes(`daily scan ${scanId}: the scan is not done 3 hours after its scan time`))).toHaveLength(1);
+  });
+
   it('assigns a drop issue to the owner and links the website changes from the last good day (item 1)', async () => {
     await onlyPage('owner-window');
     const issues = new FakeIssues('perf-owner');
