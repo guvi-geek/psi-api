@@ -446,7 +446,6 @@ export class DailyScan {
     }
   }
 
-  /** "Run now": today's scan, unless one already ran today. */
   /**
    * Tags the reports the daily scan saved before reports were tagged at save, so the report list leaves
    * them out by default (item 5). Update only; a second run tags nothing. Null when the report store
@@ -461,6 +460,7 @@ export class DailyScan {
     return { found: ids.length, tagged };
   }
 
+  /** "Run now": today's scan, unless one already ran today. */
   async runNow(by: string): Promise<{ started: boolean; scanId: string; items: number; reason?: 'NO_PAGES' }> {
     const result = await this.createScan('manual', by);
     if (result.started) this.wake();

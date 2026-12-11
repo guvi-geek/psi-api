@@ -48,6 +48,16 @@ export const REQUIRED_INDEXES: IndexSpec[] = [
   { collection: COLLECTIONS.summaries, keys: { reportId: 1 } },
 ];
 
+/**
+ * Indexes `npm run db:indexes` also creates, which the server does not require: without them the
+ * queries still work, only slower. The plain report list leaves the daily scan's reports out
+ * (`summary.source` not 'scan'); walking the reportId index, it reads past every scan report to fill
+ * a page, about 50 more a day. This index lets it read only the reports that are not the scan's (code review #5).
+ */
+export const OPTIONAL_INDEXES: IndexSpec[] = [
+  { collection: COLLECTIONS.summaries, keys: { 'summary.source': 1, reportId: -1 }, unique: false },
+];
+
 /** Which required indexes a database lacks, given each collection's index list. */
 export function missingIndexes(
   existing: Record<string, Array<{ key: Record<string, unknown>; unique?: boolean }>>,
@@ -324,6 +334,17 @@ export class MongoStore implements ReportStore {
     // so a second run (or a report the scan just saved, tagged at save) changes nothing.
     for (let start = 0; start < reportIds.length; start += TAG_BATCH) {
       const batch = reportIds.slice(start, start + TAG_BATCH);
+      // The report's own list fields first (code review #1): a report with no list entry gets one rebuilt from
+      // them (fillMissingSummaries), and it must come back tagged, not into the list. Only a report that has
+      // list fields: tagging one without would give it an entry with nothing but the tag.
+      await update<ReportDoc>(
+        getDBName(),
+        COLLECTIONS.reports,
+        { reportId: { $in: batch }, summary: { $exists: true }, 'summary.source': { $ne: 'scan' } } as Filter<ReportDoc>,
+        { 'summary.source': 'scan' } as Partial<ReportDoc>,
+        { multi: true },
+      );
+      // Counted from the list entries: what leaves the list now.
       const result = await update<SummaryDoc>(
         getDBName(),
         COLLECTIONS.summaries,

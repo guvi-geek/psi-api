@@ -231,6 +231,27 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     expect(await listed(manual, false)).toEqual([manual]);
   });
 
+  it('tags an old scan report that has no list entry, so the entry rebuilt later stays out of the list (code review #1)', async () => {
+    const db = getDBName();
+    const listed = async (reportId: string) =>
+      (await find<{ reportId: string }>(db, COLLECTIONS.summaries, { ...listFilter({}), reportId })).map((doc) => doc.reportId);
+    // A scan report saved before tagging existed whose list entry failed to write: in reports only.
+    const source = freshId();
+    const saved = storedReport(source);
+    await store.saveReport(saved.report, saved.runs);
+    const { _id, ...fields } = (await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: source }))!;
+    const unlisted = freshId('desktop');
+    const text = JSON.stringify({ ...JSON.parse(fields.report as string), reportId: unlisted });
+    await update(db, COLLECTIONS.reports, { reportId: unlisted }, { ...fields, reportId: unlisted, report: text, summary: { ...(fields.summary as object), reportId: unlisted } }, { upsert: true });
+    // No list entry to tag: none counted, but the report itself is tagged.
+    expect(await store.tagScanReports([unlisted])).toBe(0);
+    expect(await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: unlisted })).toMatchObject({ summary: { source: 'scan' } });
+    // The server adds the missing entry from the report: tagged, so not in the list.
+    await fillMissingSummaries({ all: true });
+    expect(await count(db, COLLECTIONS.summaries, { reportId: unlisted })).toBe(1);
+    expect(await listed(unlisted)).toEqual([]);
+  });
+
   describe('the UI server on MongoDB', () => {
     let app: FastifyInstance;
     let calls = 0;
