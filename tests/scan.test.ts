@@ -555,9 +555,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // The real path for the version (item 6): a real PSI response (Lighthouse 13.6.0) through runReport carries
     // the median run's version in the saved report, and the scan files the day under it.
     expect(report!.environment.lighthouseVersion).toBe('13.6.0');
-    // Item 5: the scan's report is tagged at save, so the report list leaves it out by default.
+    // Item 5: the scan's report is tagged at save, so the report list (no search) leaves it out by default.
+    // A search by its id would find it on purpose (review #9), so the plain list is what is checked.
     expect(report!.source).toBe('scan');
-    expect(await new FileStore(dir).listSummaries({ q: item!.reportId! })).toEqual([]);
+    const listed = (await new FileStore(dir).listSummaries()).map((summary) => summary.reportId);
+    expect(listed).not.toContain(item!.reportId);
+    expect((await new FileStore(dir).listSummaries({ scans: true })).map((summary) => summary.reportId)).toContain(item!.reportId);
     expect(item!.lighthouseVersion).toBe('13.6.0');
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });
