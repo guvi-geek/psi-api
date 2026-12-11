@@ -21,6 +21,8 @@ import {
 /** What the report list (sidebar, GET /reports) shows for one report. */
 export interface ReportSummary {
   reportId: string;
+  /** `scan`: saved by the daily scan (see AggregatedReport.source). Missing: measured by hand. */
+  source?: 'scan';
   host: string;
   url: string;
   strategy: Strategy;
@@ -78,11 +80,15 @@ export interface ListOptions {
   before?: string;
   /** Only reports whose page address contains this, ignoring case. */
   q?: string;
+  /** Also the daily scan's reports. Left out by default: about 50 a day would bury the reports people measure. */
+  scans?: boolean;
 }
 
 /** The list filter both stores apply, so a page reads the same from files and MongoDB. */
-export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url'>, options: ListOptions): boolean {
+export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url' | 'source'>, options: ListOptions): boolean {
   if (options.before !== undefined && !(summary.reportId < options.before)) return false;
+  // Daily scan reports only when asked for, as MongoStore filters them.
+  if (!options.scans && summary.source === 'scan') return false;
   if (options.q) {
     // The start of the report id for a search shaped like one (#18), as MongoStore matches it.
     const prefix = idPrefix(options.q);
@@ -106,6 +112,12 @@ export interface ReportStore {
   loadCategories(reportId: string): Promise<ReportCategories | null>;
   /** Stored reports, newest first: every one, or one page of them. */
   listSummaries(options?: ListOptions): Promise<ReportSummary[]>;
+  /**
+   * Tags these reports' list entries as the daily scan's, so the report list leaves them out by
+   * default. Update only. Returns how many entries it changed: a second run changes none. Missing
+   * where a store cannot tag (the file store builds its list from the reports themselves).
+   */
+  tagScanReports?(reportIds: string[]): Promise<number>;
 }
 
 /** The host folder name data/ uses, so both stores group reports the same way. */
@@ -117,6 +129,7 @@ export function summarize(report: AggregatedReport, host = hostKey(report.url)):
   const gaps = report.targets?.gaps ?? [];
   return {
     reportId: report.reportId,
+    ...(report.source ? { source: report.source } : {}),
     host,
     url: report.url,
     strategy: report.strategy,

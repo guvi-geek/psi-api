@@ -40,6 +40,8 @@ export interface RunnerOptions {
   dataDir?: string;
   /** Where a saved report goes. Defaults to files under dataDir (the CLI); the UI server passes MongoDB. */
   store?: ReportStore;
+  /** `scan` when the daily scan measures: the report is kept out of the report list by default. */
+  source?: 'scan';
   targets?: Targets;
   onRetry?: (info: RetryInfo) => void;
   onRunFinished?: (info: {
@@ -210,6 +212,8 @@ export async function runReport(options: RunnerOptions): Promise<RunnerResult> {
     errors: failures,
   });
   aggregated = applyTargets(aggregated, targets ?? loadTargets());
+  // Tagged before it is saved, so the report and its list entry carry it from the start.
+  if (options.source) aggregated = { ...aggregated, source: options.source };
 
   const runWarnings = [...warnings];
   if (stoppedEarly) {

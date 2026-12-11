@@ -19,10 +19,13 @@ export function Settings({
   data,
   activePages,
   onSave,
+  onTagReports,
 }: {
   data: ScanState;
   activePages: number | undefined;
   onSave: (body: Partial<SettingsDraft>) => Promise<boolean>;
+  /** Tags the scan reports saved before tagging existed (item 5). */
+  onTagReports: () => Promise<{ found: number; tagged: number }>;
 }) {
   const { settings } = data;
   const saved = draftOf(settings);
@@ -161,6 +164,38 @@ export function Settings({
         {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Defaults, never changed.'}{' '}
         {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : `Issue flow off: ${data.issues.offReason ?? 'GITHUB_ISSUES_TOKEN is not set'}.`}
       </p>
+      <TagOldReports onTag={onTagReports} />
     </form>
+  );
+}
+
+/**
+ * Scan reports are kept out of the report list from the day they are saved. Reports the scan saved
+ * before that are tagged here, once: it only marks them (nothing is deleted) and is safe to run again.
+ */
+function TagOldReports({ onTag }: { onTag: () => Promise<{ found: number; tagged: number }> }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  async function tag() {
+    setBusy(true);
+    setResult(null);
+    try {
+      const { found, tagged } = await onTag();
+      setResult(tagged === 0 ? `All ${found} scan reports were already out of the report list.` : `Took ${tagged} old scan report${tagged === 1 ? '' : 's'} out of the report list.`);
+    } catch (error) {
+      setResult(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <p className="note scan-settings-meta">
+      Scan reports stay out of the report list (Show scan reports brings them back).{' '}
+      <button className="button button-quiet" type="button" onClick={tag} disabled={busy} aria-busy={busy}>
+        {busy && <span className="spinner spinner-small" aria-hidden="true" />}
+        Tag old scan reports
+      </button>{' '}
+      <span role="status">{result}</span>
+    </p>
   );
 }

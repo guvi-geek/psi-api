@@ -84,6 +84,7 @@ export function ScanView() {
               data={data}
               activePages={pageList?.pages.filter((page) => page.active).length}
               onSave={(body) => act(() => api('/scan/settings', { method: 'PUT', body: JSON.stringify(body) }))}
+              onTagReports={() => api<{ found: number; tagged: number }>('/scan/tag-reports', { method: 'POST', body: '{}' })}
             />
             <LastScan
               data={data}

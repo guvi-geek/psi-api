@@ -521,6 +521,30 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(late[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)');
   });
 
+  it('tags every report the scan saved, its own and the one a second run confirmed against (item 5)', async () => {
+    await onlyPage('tag-old');
+    const scan = scanWith(null);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // A confirmed drop: the day has a scan item and a confirm item, each with its report.
+    const dropDay = await scanDay(scan, 1, 70);
+    const asked: string[] = [];
+    const tagger = new DailyScan({
+      store,
+      reports: { tagScanReports: async (ids: string[]) => (asked.push(...ids), ids.length) } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    const result = await tagger.tagOldScanReports('test');
+    expect(asked).toEqual(expect.arrayContaining([`scan-${dropDay}`, `confirm-${dropDay}`]));
+    expect(result).toEqual({ found: asked.length, tagged: asked.length });
+    // No duplicates: a confirm item's scanReportId is its day's own report.
+    expect(new Set(asked).size).toBe(asked.length);
+    // A store that cannot tag (the file store): null, and the route answers 501.
+    expect(await scanWith(null).tagOldScanReports('test')).toBeNull();
+  });
+
   it('assigns a drop issue to the owner and links the website changes from the last good day (item 1)', async () => {
     await onlyPage('owner-window');
     const issues = new FakeIssues('perf-owner');
@@ -691,6 +715,9 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // The real path for the version (item 6): a real PSI response (Lighthouse 13.6.0) through runReport carries
     // the median run's version in the saved report, and the scan files the day under it.
     expect(report!.environment.lighthouseVersion).toBe('13.6.0');
+    // Item 5: the scan's report is tagged at save, so the report list leaves it out by default.
+    expect(report!.source).toBe('scan');
+    expect(await new FileStore(dir).listSummaries({ q: item!.reportId! })).toEqual([]);
     expect(item!.lighthouseVersion).toBe('13.6.0');
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });

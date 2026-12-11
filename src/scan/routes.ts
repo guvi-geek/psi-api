@@ -170,6 +170,17 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     return reply.status(202).send({ scanId: result.scanId, items: result.items });
   });
 
+  // Item 5: tags the scan reports saved before tagging at save existed. Update only, safe to run again.
+  app.post('/scan/tag-reports', async (req, reply) => {
+    if (!scan) return off(reply);
+    if (!jsonOnly(req, reply)) return reply;
+    const result = await scan.tagOldScanReports(changedBy(req));
+    if (!result) {
+      return reply.status(501).send({ error: { code: 'NOT_SUPPORTED', message: 'This report store cannot tag reports.' } });
+    }
+    return reply.send(result);
+  });
+
   app.get('/scan/pages', async (_req, reply) => {
     if (!scan) return off(reply);
     const pages = await scan.store.pages();

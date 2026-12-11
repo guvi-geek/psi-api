@@ -372,6 +372,22 @@ export class ScanStore {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { state: 'closed', closedAt: now });
   }
 
+  /** Every report the daily scan saved: each item's own report, and the one a second run confirmed against. */
+  async scanReportIds(): Promise<string[]> {
+    const items = await find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { $or: [{ reportId: { $ne: null } }, { scanReportId: { $exists: true } }] } as Filter<ScanItem>,
+      { projection: { _id: 0, reportId: 1, scanReportId: 1 } },
+    );
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item.reportId) ids.add(item.reportId);
+      if (item.scanReportId) ids.add(item.scanReportId);
+    }
+    return [...ids];
+  }
+
   /** Alerts whose issue is open on GitHub. */
   openAlerts(): Promise<ScanAlert[]> {
     return find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { state: 'open' }, { sort: { scanId: 1 } });
