@@ -17,7 +17,7 @@ import { FileStore, type ReportStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import type { IssueClient } from '../src/scan/github.js';
-import { istDate, type ItemMetrics } from '../src/scan/rules.js';
+import { istDate, nextDay, type ItemMetrics } from '../src/scan/rules.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -36,11 +36,12 @@ const fetchImpl = (async () => {
 /** GitHub as the tests see it: every call is kept, nothing is sent. */
 class FakeIssues implements IssueClient {
   readonly repo = 'test/psi-api';
-  opened: Array<{ title: string; body: string; labels: string[] }> = [];
+  constructor(readonly assignee: string | null = null) {}
+  opened: Array<{ title: string; body: string; labels: string[]; assignees?: string[] }> = [];
   comments: Array<{ number: number; body: string }> = [];
   closed: number[] = [];
-  async open(title: string, body: string, labels: string[]) {
-    this.opened.push({ title, body, labels });
+  async open(title: string, body: string, labels: string[], assignees?: string[]) {
+    this.opened.push({ title, body, labels, ...(assignees?.length ? { assignees } : {}) });
     return { number: 100 + this.opened.length, url: `https://github.com/test/psi-api/issues/${100 + this.opened.length}` };
   }
   async comment(number: number, body: string) {
@@ -407,6 +408,54 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(retry.json().error.code).toBe('NOTHING_TO_RETRY');
     expect((await app.inject({ method: 'GET', url: '/scan' })).json().retryable).toBe(0);
     await app.close();
+  });
+
+  it('assigns a drop issue to the owner and links the website changes from the last good day (item 1)', async () => {
+    await onlyPage('owner-window');
+    const issues = new FakeIssues('perf-owner');
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // A drop its second run did not confirm (noise): no issue, and the day still counts as good.
+    const noisy = await scanDay(scan, 1, 70, 90);
+    expect(issues.opened).toHaveLength(0);
+    // The next day's drop is confirmed: the window starts at the noisy day, the last good one.
+    const dropDay = await scanDay(scan, 1, 70);
+    expect(issues.opened).toHaveLength(1);
+    const [opened] = issues.opened;
+    expect(opened!.assignees).toEqual(['perf-owner']);
+    expect(opened!.labels).toEqual(['perf-drop']);
+    expect(opened!.body).toContain(`between ${noisy}, the last good day, and ${dropDay}, the drop day`);
+    expect(opened!.body).toContain(`https://github.com/guvi-geek/qwik-guvi/commits/main/?since=${noisy}&until=${nextDay(dropDay)}`);
+    // Dates and a link only: nothing from the website's commits is in the issue.
+    expect(opened!.body).not.toMatch(/author|committed|Merge pull request/i);
+  });
+
+  it('starts the window at the last day the 10 point rule judged good, not at a paused day (review #4)', async () => {
+    await onlyPage('window-paused');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // Three days build the baseline (no day before them was judged), then one day judged good on 13.6.0.
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    const judgedGood = await scanDay(scan, 1, 90);
+    // PSI moves to 13.7.0 and the page sits 20 points down, still PASS: the 10 point rule is paused, no drop.
+    for (let n = 0; n < 3; n++) await scanDay(scan, 1, 70, 70, 'PASS', '13.7.0');
+    expect(issues.opened).toHaveLength(0);
+    // With 3 days on 13.7.0 the rule is on again: 55 is a drop, confirmed.
+    const dropDay = await scanDay(scan, 1, 55, 55, 'PASS', '13.7.0');
+    expect(issues.opened).toHaveLength(1);
+    // The paused days were not judged by score, so the window reaches back to the 13.6.0 day.
+    expect(issues.opened[0]!.body).toContain(`between ${judgedGood}, the last good day, and ${dropDay}, the drop day`);
+  });
+
+  it('opens a drop issue unassigned when no owner is set, as before (item 1)', async () => {
+    await onlyPage('no-owner');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    await scanDay(scan, 1, 70);
+    expect(issues.opened).toHaveLength(1);
+    expect(issues.opened[0]).not.toHaveProperty('assignees');
+    expect(issues.opened[0]!.body).toContain('**What changed:**');
   });
 
   it('pauses only the 10 point rule after a Lighthouse update, and names the version in the issue (item 6)', async () => {

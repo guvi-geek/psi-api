@@ -8,6 +8,9 @@ import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
+  changesLink,
+  changesSection,
+  judgedGood,
   dropKind,
   frozenBaseline,
   isDrop,
@@ -607,6 +610,109 @@ describe('the start-up version fill (review 2 #3)', () => {
       ['a', '13.7.0'],
       ['b', '13.7.0'],
     ]);
+  });
+});
+
+describe('the issue owner and the changes window (item 1)', () => {
+  it('reads the owner and the website repository from the host settings, all optional', () => {
+    const client = issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't' })!;
+    // Not set: no assignee, and the qwik-guvi main default, as before these settings existed.
+    expect(client.assignee).toBeNull();
+    expect(client.changes).toEqual({ repo: 'guvi-geek/qwik-guvi', branch: 'main' });
+    const set = issueClientFromEnv({
+      GITHUB_ISSUES_TOKEN: 't',
+      GITHUB_ISSUES_ASSIGNEE: ' @Some-Owner ',
+      GITHUB_CHANGES_REPO: 'guvi-geek/site',
+      GITHUB_CHANGES_BRANCH: 'release/2026',
+    })!;
+    expect(set.assignee).toBe('Some-Owner');
+    expect(set.changes).toEqual({ repo: 'guvi-geek/site', branch: 'release/2026' });
+    expect(issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: '' })!.assignee).toBeNull();
+    for (const [name, value, message] of [
+      ['GITHUB_ISSUES_ASSIGNEE', 'two words', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login/],
+      ['GITHUB_ISSUES_ASSIGNEE', 'bad--login', /GITHUB_ISSUES_ASSIGNEE/],
+      ['GITHUB_CHANGES_REPO', 'not a repo', /GITHUB_CHANGES_REPO must be owner\/name/],
+      ['GITHUB_CHANGES_BRANCH', 'a b', /GITHUB_CHANGES_BRANCH must be a branch name/],
+      ['GITHUB_CHANGES_BRANCH', '../x', /GITHUB_CHANGES_BRANCH/],
+    ] as const) {
+      expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', [name]: value })).toThrow(message);
+    }
+  });
+
+  it('assigns the owner, and opens unassigned (keeping the label) when GitHub refuses the login', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let refuse: 'assignee' | 'both' | 'none' = 'none';
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      bodies.push(body);
+      if ((refuse === 'assignee' || refuse === 'both') && body.assignees) return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+      if (refuse === 'both' && body.labels) return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+      return new Response(JSON.stringify({ number: 7, html_url: 'https://github.com/a/b/issues/7' }), { status: 201 });
+    }) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl);
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toEqual({ number: 7, url: 'https://github.com/a/b/issues/7', assigned: true });
+    expect(bodies.at(-1)).toMatchObject({ labels: ['perf-drop'], assignees: ['owner'] });
+    // A login GitHub cannot assign: the issue opens without it, label kept, and says so.
+    refuse = 'assignee';
+    bodies.length = 0;
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [['perf-drop'], undefined],
+    ]);
+    // Refused for the label too: the assignee goes first, then the label; the drop is never lost.
+    refuse = 'both';
+    bodies.length = 0;
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [['perf-drop'], undefined],
+      [undefined, undefined],
+    ]);
+  });
+
+  it('counts a day as good only when the 10 point rule judged it (review #4)', () => {
+    const on = (version: string, score: number) => ({ ...day(score), lighthouseVersion: version });
+    const oldDays = [90, 91, 89].map((score) => on('13.6.0', score));
+    const judged =baselineOf([on('13.7.0', 90), on('13.7.0', 91), on('13.7.0', 89)], '13.7.0')!;
+    const scanDay = (drop: boolean, extra: object = {}) => ({ baseline: judged, lighthouseVersion: '13.7.0', drop, ...extra });
+    expect(judgedGood(scanDay(false))).toBe(true);
+    // A drop its second run did not confirm is noise: still good. A confirmed or pending one is not.
+    expect(judgedGood(scanDay(true, { confirmed: false }))).toBe(true);
+    expect(judgedGood(scanDay(true, { confirmed: true }))).toBe(false);
+    expect(judgedGood(scanDay(true))).toBe(false);
+    // Not judged by score: no baseline yet, the rule paused after an update, or a day on another version.
+    expect(judgedGood({ baseline: null, lighthouseVersion: '13.7.0', drop: false })).toBe(false);
+    expect(judgedGood({ baseline: baselineOf(oldDays, '13.7.0')!, lighthouseVersion: '13.7.0', drop: false })).toBe(false);
+    expect(judgedGood(scanDay(false, { lighthouseVersion: '13.8.0' }))).toBe(false);
+    // A baseline saved before versions were stored (no version, no scoreRule) judged as before.
+    expect(judgedGood({ baseline: { lighthouseVersion: undefined, scoreRule: undefined }, drop: false })).toBe(true);
+  });
+
+  it('links the website commits of the window in whole days, taking in the drop day', () => {
+    // GitHub reads the dates as UTC midnight (05:30 in India): `until` is the day after the drop day.
+    expect(changesLink({ repo: 'guvi-geek/qwik-guvi', branch: 'main', since: '2026-12-08', until: '2026-12-10' })).toBe(
+      'https://github.com/guvi-geek/qwik-guvi/commits/main/?since=2026-12-08&until=2026-12-11',
+    );
+    expect(changesLink({ repo: 'a/b', branch: 'release/v 2', since: '2026-12-31', until: '2026-12-31' })).toBe(
+      'https://github.com/a/b/commits/release/v%202/?since=2026-12-31&until=2027-01-01',
+    );
+  });
+
+  it('puts only dates and the link in the issue: no commit titles or authors, and names the start day', () => {
+    const window = { repo: 'guvi-geek/qwik-guvi', branch: 'main', since: '2026-12-08', sinceIsLastGood: true, until: '2026-12-10' };
+    const section = changesSection(window);
+    expect(section).toContain('website commits dated between 2026-12-08, the last good day, and 2026-12-10, the drop day');
+    // By commit date, and it says what that leaves out (review #7).
+    expect(section).toContain('The list goes by commit date: a commit dated earlier but merged in this window without a merge commit is not in it.');
+    expect(section).toContain('https://github.com/guvi-geek/qwik-guvi/commits/main/?since=2026-12-08&until=2026-12-11');
+    expect(section).toContain('(needs access to guvi-geek/qwik-guvi)');
+    expect(section).toContain('A drop can also have no code cause');
+    expect(changesSection({ ...window, sinceIsLastGood: false })).toContain('2026-12-08, the oldest baseline day (no earlier day in the last 30 was judged good)');
+    const options = { url: 'https://www.guvi.in/', strategy: 'mobile' as const, scanId: '2026-12-10', baseline: baselineOf([day(92), day(90), day(91)])!, today: day(71, 'FAIL'), todayReportId: 't', confirmReportId: 'c', publicUrl: 'https://ui.test' };
+    expect(issueBody({ ...options, changes: window })).toContain('**What changed:**');
+    // Without a window (no earlier day kept), no section.
+    expect(issueBody(options)).not.toContain('What changed');
   });
 });
 

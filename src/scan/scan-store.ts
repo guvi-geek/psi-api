@@ -7,7 +7,7 @@ import { ObjectId, type Filter } from 'mongodb';
 import { atomicUpsert, claimOne, count, find, findOne, getDBName, insert, insertMany, update } from '../db/mongo.js';
 import type { IndexSpec } from '../db/mongo-store.js';
 import type { Strategy } from '../types.js';
-import { nextDay, type Baseline, type DropKind, type ItemMetrics } from './rules.js';
+import { judgedGood, LAST_GOOD_LOOKBACK_DAYS, nextDay, type Baseline, type DropKind, type ItemMetrics } from './rules.js';
 
 export const SCAN_COLLECTIONS = {
   pages: 'scanPages',
@@ -383,6 +383,22 @@ export class ScanStore {
 
   items(scanId: string): Promise<ScanItem[]> {
     return find<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId }, { sort: { order: 1 } });
+  }
+
+  /**
+   * The newest scan day of a page before `scanId` that was judged good (see judgedGood), within the
+   * last LAST_GOOD_LOOKBACK_DAYS finished days. Null when none is. The lookback reaches past a paused
+   * stretch after a Lighthouse update (3 days) with room to spare. Uses the { url, strategy,
+   * finishedAt } index for the page, then sorts its few days.
+   */
+  async lastGoodDay(url: string, strategy: Strategy, scanId: string): Promise<string | null> {
+    const days = await find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { url, strategy, scanId: { $lt: scanId }, kind: 'scan', status: 'done' },
+      { sort: { scanId: -1 }, limit: LAST_GOOD_LOOKBACK_DAYS, projection: { scanId: 1, baseline: 1, lighthouseVersion: 1, drop: 1, confirmed: 1 } },
+    );
+    return days.find((day) => judgedGood(day))?.scanId ?? null;
   }
 
   /** The finished daily items of a page before `scanId`, newest first: the baseline's days. */

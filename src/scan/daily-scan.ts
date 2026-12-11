@@ -10,7 +10,7 @@ import type { ReportStore } from '../report-store.js';
 import { runReport } from '../runner.js';
 import type { AggregatedReport, Strategy } from '../types.js';
 import { verdictWord } from '../verdict.js';
-import { DROP_LABEL, type IssueClient } from './github.js';
+import { DEFAULT_CHANGES, DROP_LABEL, type ChangesRepo, type IssueClient } from './github.js';
 import {
   BASELINE_DAYS,
   baselineOf,
@@ -31,6 +31,7 @@ import {
   sameVersion,
   scoreComparable,
   versionChangeComment,
+  type ChangesWindow,
   type ItemMetrics,
 } from './rules.js';
 import type { PageGroup, ScanItem, ScanRun, ScanStore } from './scan-store.js';
@@ -531,6 +532,25 @@ export class DailyScan {
     }
   }
 
+  /**
+   * The window of website changes a drop issue points at: from the page's last good scan day to the drop day.
+   * With no good day kept, it starts at the oldest baseline day (the issue says so). Null when the page has
+   * no earlier finished day at all, or the store cannot be read: the issue then opens without the section,
+   * rather than not at all.
+   */
+  private async changesWindow(item: ScanItem, changes: ChangesRepo): Promise<ChangesWindow | null> {
+    const { store, log } = this.options;
+    try {
+      const lastGood = await store.lastGoodDay(item.url, item.strategy, item.scanId);
+      if (lastGood) return { ...changes, since: lastGood, sinceIsLastGood: true, until: item.scanId };
+      const oldest = (await store.history(item.url, item.strategy, item.scanId, BASELINE_DAYS)).at(-1)?.scanId;
+      return oldest ? { ...changes, since: oldest, sinceIsLastGood: false, until: item.scanId } : null;
+    } catch (error) {
+      log.warn(`daily scan ${item.scanId}: could not find the last good day of ${item.url} (${item.strategy}): ${messageOf(error)}`);
+      return null;
+    }
+  }
+
   private async openIssue(item: ScanItem, metrics: ItemMetrics, confirmReportId: string): Promise<void> {
     const { store, issues, log } = this.options;
     const label = `${item.url} (${item.strategy})`;
@@ -545,7 +565,9 @@ export class DailyScan {
     );
     // The title and table show the day's own run; the second run only confirmed it.
     const today = scanItem && scanItem.score !== undefined ? historyMetrics(scanItem) : metrics;
-    let opened: { number: number; url: string };
+    const changes = await this.changesWindow(item, issues.changes ?? DEFAULT_CHANGES);
+    const assignees = issues.assignee ? [issues.assignee] : [];
+    let opened: { number: number; url: string; assigned?: boolean };
     try {
       opened = await issues.open(
         issueTitle(item.url, item.strategy, baseline, today),
@@ -558,13 +580,18 @@ export class DailyScan {
           todayReportId: item.scanReportId ?? confirmReportId,
           confirmReportId,
           publicUrl: this.options.publicUrl,
+          ...(changes ? { changes } : {}),
         }),
         [DROP_LABEL],
+        assignees,
       );
     } catch (error) {
       // The drop still shows in the UI; the next confirmed drop tries again.
       log.warn(`daily scan ${item.scanId}: could not open the issue for ${label}: ${messageOf(error)}`);
       return;
+    }
+    if (opened.assigned === false) {
+      log.warn(`daily scan ${item.scanId}: GitHub refused to assign issue #${opened.number} to ${issues.assignee} (check GITHUB_ISSUES_ASSIGNEE and that login's access to ${issues.repo}); it opened unassigned`);
     }
     const record = () =>
       store.addIssue({
