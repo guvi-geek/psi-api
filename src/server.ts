@@ -710,6 +710,8 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
             store: new ScanStore(),
             reports: store,
             issues,
+            // The real reason the flow is off, for the log and the Settings panel: a bad repo, not a missing token.
+            ...(issuesError ? { issuesOffReason: issuesError } : {}),
             publicUrl: process.env.PSI_PUBLIC_URL?.trim() || DEFAULT_PUBLIC_URL,
             log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
           });

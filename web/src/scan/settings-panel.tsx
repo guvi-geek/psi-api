@@ -159,7 +159,7 @@ export function Settings({
       </div>
       <p className="note scan-settings-meta">
         {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Defaults, never changed.'}{' '}
-        {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : 'Issue flow off (no GITHUB_ISSUES_TOKEN).'}
+        {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : `Issue flow off: ${data.issues.offReason ?? 'GITHUB_ISSUES_TOKEN is not set'}.`}
       </p>
     </form>
   );

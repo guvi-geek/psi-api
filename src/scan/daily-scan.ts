@@ -55,8 +55,14 @@ export interface DailyScanOptions {
   store: ScanStore;
   /** Where each scan report is saved, like a UI report. */
   reports: ReportStore;
-  /** Null when GITHUB_ISSUES_TOKEN is not set: the issue flow is off. */
+  /** Null when the issue flow is off: GITHUB_ISSUES_TOKEN is not set, or GITHUB_ISSUES_REPO is malformed. */
   issues: IssueClient | null;
+  /**
+   * Why the issue flow is off, said where it shows (the log, the Settings panel). Missing: the token is not
+   * set, the usual reason. The server passes the real one when GITHUB_ISSUES_REPO is malformed, so a bad
+   * repo is never reported as a missing token.
+   */
+  issuesOffReason?: string;
   /** The UI's address, for report links in issues. */
   publicUrl: string;
   log: ScanLog;
@@ -141,6 +147,12 @@ export class DailyScan {
 
   get issuesRepo(): string | null {
     return this.options.issues?.repo ?? null;
+  }
+
+  /** Why the issue flow is off, in words; null while it is on. */
+  get issuesOffReason(): string | null {
+    if (this.options.issues) return null;
+    return this.options.issuesOffReason ?? 'GITHUB_ISSUES_TOKEN is not set';
   }
 
   get store(): ScanStore {
@@ -555,7 +567,7 @@ export class DailyScan {
     const { store, issues, log } = this.options;
     const label = `${item.url} (${item.strategy})`;
     if (!issues) {
-      log.info(`daily scan ${item.scanId}: confirmed drop on ${label}; the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)`);
+      log.info(`daily scan ${item.scanId}: confirmed drop on ${label}; the perf issue flow is off (${this.issuesOffReason})`);
       return;
     }
     const baseline = item.baseline;

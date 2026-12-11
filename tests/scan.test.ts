@@ -1016,7 +1016,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // Other runs' pages may sit in the test database's last scan; this page is in the results.
     expect(state.lastRun).toMatchObject({ trigger: 'manual', startedBy: 'seo@guvi.in', status: 'running' });
     expect(state.results.find((row: { url: string }) => row.url === url)).toMatchObject({ group: 'A', mobile: { status: 'queued' } });
-    expect(state.issues).toEqual({ on: false, repo: null });
+    expect(state.issues).toEqual({ on: false, repo: null, offReason: 'GITHUB_ISSUES_TOKEN is not set' });
 
     // Pages: add, refuse a duplicate and an address PSI cannot measure, change the group, turn off.
     const added = await app.inject({ method: 'POST', url: '/scan/pages', headers: json, payload: { url: `${url}-new`, group: 'B' } });

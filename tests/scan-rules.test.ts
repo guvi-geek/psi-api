@@ -4,7 +4,7 @@ import { buildServer } from '../src/server.js';
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
 import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
-import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
+import { GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
@@ -628,6 +628,22 @@ describe('the issue owner and the changes window (item 1)', () => {
     expect(set.assignee).toBe('Some-Owner');
     expect(set.changes).toEqual({ repo: 'guvi-geek/site', branch: 'release/2026' });
     expect(issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: '' })!.assignee).toBeNull();
+  });
+
+  it('says why the issue flow is off: a missing token, or the real reason a bad repo gives (PR #24 review)', () => {
+    const scan = (options: { issues?: IssueClient | null; issuesOffReason?: string }) =>
+      new DailyScan({ store: {} as ScanStore, reports: {} as ReportStore, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn() {} }, ...options });
+    expect(scan({}).issuesOffReason).toBe('GITHUB_ISSUES_TOKEN is not set');
+    // The server passes the error a malformed GITHUB_ISSUES_REPO gave: that is what the log and the Settings panel show.
+    let repoError = '';
+    try {
+      issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_REPO: 'not a repo' });
+    } catch (error) {
+      repoError = (error as Error).message;
+    }
+    expect(scan({ issuesOffReason: repoError }).issuesOffReason).toBe('GITHUB_ISSUES_REPO must be owner/name, not "not a repo"');
+    // The flow on: no reason.
+    expect(scan({ issues: issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't' }) }).issuesOffReason).toBeNull();
   });
 
   it('warns about a bad optional setting and uses its default, so drop issues still open (PR #24 review)', () => {
