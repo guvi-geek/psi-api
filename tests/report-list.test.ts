@@ -134,9 +134,11 @@ describe('GET /reports, a page at a time', () => {
     // An id inside another id's text does not count: only the start.
     expect(matchesList({ reportId: 'x-2026-11-27T10', url: 'https://x.test/' }, { q: '2026-11-27' })).toBe(false);
     // The MongoDB filter: the start of the id, case-sensitive, so the reportId index serves it.
-    // Without `scans`, the filter also leaves out the daily scan's reports (item 5).
+    // Without `scans`, the filter also leaves out the daily scan's reports (item 5), except for a search
+    // shaped like a report id, which finds its report either way (review #9).
     const noScans = { 'summary.source': { $ne: 'scan' } };
-    expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' }, ...noScans });
+    expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' } });
+    expect(listFilter({ before: 'z' })).toEqual({ reportId: { $lt: 'z' }, ...noScans });
     const text = { $regex: 'a\\.b', $options: 'i' };
     expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }], ...noScans });
     expect(listFilter({ q: 'a.b', scans: true })).toEqual({ $or: [{ url: text }, { reportId: text }] });
@@ -194,6 +196,11 @@ describe('daily scan reports in the report list (item 5)', () => {
     expect(all.reports[0]).toMatchObject({ reportId: SCAN, source: 'scan' });
     expect(all.reports[1]).not.toHaveProperty('source');
     expect((await server.inject({ method: 'GET', url: '/reports?scans=yes' })).statusCode).toBe(400);
+    // A search shaped like a report id finds scan reports without the toggle (review #9): a pasted id, or a
+    // date prefix both ids share. A page or text search still leaves them out.
+    expect(ids((await server.inject({ method: 'GET', url: `/reports?q=${SCAN}` })).json())).toEqual([SCAN]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=2026-12-10t10' })).json())).toEqual([SCAN, MANUAL]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=mobile' })).json())).toEqual([MANUAL]);
     // The report itself still opens by its id (the Daily scan view links it).
     expect((await server.inject({ method: 'GET', url: `/report/${SCAN}` })).statusCode).toBe(200);
   });

@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
-import { closeMongo, connectMongo, count, findOne, getDBName, indexesOf, isNamespaceNotFound, update } from '../src/db/mongo.js';
+import { closeMongo, connectMongo, count, find, findOne, getDBName, indexesOf, isNamespaceNotFound, update } from '../src/db/mongo.js';
 import { COLLECTIONS, fillMissingSummaries, listFilter, MongoStore } from '../src/db/mongo-store.js';
 import { buildServer } from '../src/server.js';
 import { makeReport } from './helpers.js';
@@ -199,7 +199,10 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
   });
 
   it('keeps daily scan reports out of the list, tags old ones once, and keeps the tag through a rewrite (item 5)', async () => {
-    const listed = async (reportId: string, scans: boolean) => (await store.listSummaries({ q: reportId, scans })).map((summary) => summary.reportId);
+    // Whether the list (no search) would show this report: the list's own filter, narrowed to its id. A search
+    // by the id itself would not do: a search shaped like an id finds scan reports on purpose (review #9).
+    const listed = async (reportId: string, scans: boolean) =>
+      (await find<{ reportId: string }>(getDBName(), COLLECTIONS.summaries, { ...listFilter({ scans }), reportId })).map((doc) => doc.reportId);
     // Tagged at save: left out by default, listed with scans, and tagged in the list entry.
     const tagged = freshId();
     const saved = storedReport(tagged);
@@ -207,6 +210,8 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     expect(await listed(tagged, false)).toEqual([]);
     expect(await listed(tagged, true)).toEqual([tagged]);
     expect((await store.listSummaries({ q: tagged, scans: true }))[0]).toMatchObject({ source: 'scan' });
+    // Its id pasted into the search finds it without `scans` (review #9).
+    expect((await store.listSummaries({ q: tagged })).map((summary) => summary.reportId)).toEqual([tagged]);
     // Saved before tagging existed: listed until "Tag old scan reports" tags it, once.
     const old = freshId();
     const oldReport = storedReport(old);

@@ -150,8 +150,9 @@ export function listFilter(options: ListOptions): Record<string, unknown> {
     filter.$or = [{ url: pattern }, { reportId: pattern }];
   }
   // The daily scan's reports only when asked for. Read from the small summary while walking the
-  // reportId index; `$ne` also keeps summaries written before the tag existed (no field).
-  if (!options.scans) filter['summary.source'] = { $ne: 'scan' };
+  // reportId index; `$ne` also keeps summaries written before the tag existed (no field). A search
+  // shaped like a report id finds its report either way: an id pasted from an issue is a scan report.
+  if (!options.scans && prefix === null) filter['summary.source'] = { $ne: 'scan' };
   return filter;
 }
 
