@@ -550,6 +550,73 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     ]);
   });
 
+  it('judges an empty run started again as a new scan, so it alerts if it then hangs (code review #3)', async () => {
+    await onlyPage('restart-empty');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // An empty run (no page was on, as older code made them) finished at 07:30, before the 10:00 deadline.
+    const scanId = istDate(clock);
+    await store.createScan(scanId, [], 'schedule', 'test', clock);
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', total: 0, firstFinishedAt: clock });
+    // 08:00: a page is on and Run now starts it again. Its empty finish goes with it.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    expect(await scan.runNow('test')).toMatchObject({ started: true, scanId });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1, firstFinishedAt: null, reopenedAt: null });
+    // 11:00, still stuck: late. Before the fix the empty finish at 07:30 excused it all day.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+      `Daily scan late: ${scanId} stuck at 0 of 1 items`,
+    ]);
+    // It finishes: the first finish is recorded again.
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', firstFinishedAt: clock });
+  });
+
+  it('posts the closing comment once when closing the alert fails and is tried again (code review #1)', async () => {
+    await onlyPage('stall-close-retry');
+    await scanOn();
+    // This alert's issue gets a number of its own, and only its close fails (twice): other days' alerts left
+    // open in the shared test database are closed by these ticks too, and must not use up the failures.
+    const own = randomInt(1_000_000, 2_000_000);
+    let closeFailures = 2;
+    class FlakyClose extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        await super.open(title, body, labels, assignees);
+        return { number: own, url: `https://github.com/test/psi-api/issues/${own}` };
+      }
+      override async close(number: number) {
+        if (number === own && closeFailures > 0) {
+          closeFailures -= 1;
+          throw new Error('GitHub 502');
+        }
+        return super.close(number);
+      }
+    }
+    const issues = new FlakyClose();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((issue) => issue.title.includes(scanId))).toHaveLength(1);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    // Two ticks whose close fails, then one that closes it: one comment, not three.
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(closeFailures).toBe(0);
+    expect(issues.closed.filter((number) => number === own)).toHaveLength(1);
+    expect(issues.comments.filter((comment) => comment.number === own)).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
   it('records when the scan is switched on only on the switch from off to on, also on a first save (code review #5)', async () => {
     // Its own settings, never saved: the first save switching it on inserts them with enabledAt.
     const fresh = new ScanStore(`test-${randomBytes(4).toString('hex')}-switch`);

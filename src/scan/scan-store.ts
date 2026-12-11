@@ -34,6 +34,8 @@ export interface ScanAlert {
   issueUrl: string | null;
   openedAt: Date | null;
   closedAt: Date | null;
+  /** When the closing comment was posted. Set, the comment is not posted again when the close itself failed. */
+  endCommentedAt?: Date | null;
 }
 
 const alertId = (scanId: string) => `stall-${scanId}`;
@@ -96,16 +98,18 @@ export interface ScanRun {
   startedAt: Date;
   finishedAt: Date | null;
   /**
-   * When the run first finished. Set once and never cleared, unlike finishedAt, which Retry and a
-   * late second run clear when they reopen the run. Missing: never finished yet.
+   * When the run first finished. Set once, unlike finishedAt, which Retry and a late second run clear
+   * when they reopen the run. Missing or null: never finished yet. Cleared only when an empty run
+   * (no items) starts again as a new scan (createScan): its empty finish says nothing about the scan.
    */
-  firstFinishedAt?: Date;
+  firstFinishedAt?: Date | null;
   /**
    * When the run was last reopened after finishing (Retry, or a second run queued to a done run).
    * A run that first finished on time and was reopened after its deadline is not late; one reopened
    * before its deadline is judged as any running scan, so a Retry that hangs still raises an alert.
+   * Cleared, with firstFinishedAt, when an empty run starts again as a new scan.
    */
-  reopenedAt?: Date;
+  reopenedAt?: Date | null;
   total: number;
   done: number;
   failed: number;
@@ -205,8 +209,10 @@ export class ScanStore {
       // Already on: keep its enabledAt.
       const kept = await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name, enabled: true }, fields);
       if (kept.matchedCount === 1) return;
-      // No settings yet: insert them, switched on now. Another save inserting at once makes this match nothing.
-      // The filter's `name` goes into the inserted document by itself.
+      // No settings yet: insert them, switched on now. The filter's `name` goes into the inserted document by itself.
+      // The settings collection has no unique index on `name`: two first-ever saves at the same instant could each
+      // insert a document, and settings() then reads either. That gap is older than this code; closing it needs a
+      // unique index created by `npm run db:indexes` before the deploy, or the daily scan starts switched off.
       const inserted = await atomicUpsert<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name }, { ...fields, enabledAt: now });
       if (inserted.upsertedCount === 1) return;
     }
@@ -282,7 +288,9 @@ export class ScanStore {
         this.db,
         SCAN_COLLECTIONS.runs,
         { scanId, total: 0, status: { $in: ['done', 'stopped'] } },
-        { status: 'running', trigger, startedBy: by, startedAt: now, finishedAt: null, total: items.length, done: 0, failed: 0 },
+        // A new scan: the empty run's finish and reopen times go with it, or its empty finish before the deadline
+        // would excuse this scan from the late-scan alert all day (code review #3).
+        { status: 'running', trigger, startedBy: by, startedAt: now, finishedAt: null, firstFinishedAt: null, reopenedAt: null, total: items.length, done: 0, failed: 0 },
       );
       if (restarted.matchedCount !== 1) return false;
     }
@@ -407,6 +415,11 @@ export class ScanStore {
 
   async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  }
+
+  /** Records the closing comment, so a close that fails is tried again without posting the comment again. */
+  async markAlertCommented(scanId: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { endCommentedAt: now });
   }
 
   async markAlertClosed(scanId: string, now: Date): Promise<void> {
@@ -568,7 +581,7 @@ export class ScanStore {
     // The first finish only, and only when this call finished it: a run another process stopped or finished
     // meanwhile (the update above matched nothing) did not finish here. The late-scan alert reads it.
     if (finished.matchedCount === 1) {
-      await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, firstFinishedAt: { $exists: false } } as Filter<ScanRun>, { firstFinishedAt: now });
+      await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, firstFinishedAt: null } as Filter<ScanRun>, { firstFinishedAt: now });
     }
     // A confirmation queued while this ran keeps the scan going.
     if ((await openItems()) > 0) await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'done' }, { status: 'running', finishedAt: null, reopenedAt: now });
