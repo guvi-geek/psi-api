@@ -310,6 +310,22 @@ export class ScanStore {
     await update<ScanRun & { repairedAt: Date | null }>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { repairedAt: null });
   }
 
+  /** Every report the daily scan saved: each item's own report, and the one a second run confirmed against. */
+  async scanReportIds(): Promise<string[]> {
+    const items = await find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { $or: [{ reportId: { $ne: null } }, { scanReportId: { $exists: true } }] } as Filter<ScanItem>,
+      { projection: { _id: 0, reportId: 1, scanReportId: 1 } },
+    );
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item.reportId) ids.add(item.reportId);
+      if (item.scanReportId) ids.add(item.scanReportId);
+    }
+    return [...ids];
+  }
+
   /**
    * The items of a finished or stopped scan that never got a result: failed, skipped when the
    * scan was stopped, or left running by a process that died. A retry puts them back.

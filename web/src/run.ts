@@ -177,10 +177,12 @@ export function groupReports(reports: ReportRow[]): HostGroup[] {
 }
 
 /** The report list request: one page of 50, older than `before`, matching `q`. */
-export function reportsPath(options: { q?: string; before?: string } = {}): string {
+export function reportsPath(options: { q?: string; before?: string; scans?: boolean } = {}): string {
   const params = new URLSearchParams({ limit: '50' });
   if (options.before) params.set('before', options.before);
   if (options.q) params.set('q', options.q);
+  // The daily scan's reports: left out unless asked for (item 5).
+  if (options.scans) params.set('scans', '1');
   return `/reports?${params}`;
 }
 

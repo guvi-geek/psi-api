@@ -198,6 +198,34 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     await expect(store.saveReport({ ...report, reportId: '../x' }, runs)).rejects.toThrow(/invalid reportId/);
   });
 
+  it('keeps daily scan reports out of the list, tags old ones once, and keeps the tag through a rewrite (item 5)', async () => {
+    const listed = async (reportId: string, scans: boolean) => (await store.listSummaries({ q: reportId, scans })).map((summary) => summary.reportId);
+    // Tagged at save: left out by default, listed with scans, and tagged in the list entry.
+    const tagged = freshId();
+    const saved = storedReport(tagged);
+    await store.saveReport({ ...saved.report, source: 'scan' }, saved.runs);
+    expect(await listed(tagged, false)).toEqual([]);
+    expect(await listed(tagged, true)).toEqual([tagged]);
+    expect((await store.listSummaries({ q: tagged, scans: true }))[0]).toMatchObject({ source: 'scan' });
+    // Saved before tagging existed: listed until "Tag old scan reports" tags it, once.
+    const old = freshId();
+    const oldReport = storedReport(old);
+    await store.saveReport(oldReport.report, oldReport.runs);
+    expect(await listed(old, false)).toEqual([old]);
+    expect(await store.tagScanReports([old, tagged])).toBe(1);
+    expect(await listed(old, false)).toEqual([]);
+    expect(await store.tagScanReports([old, tagged])).toBe(0);
+    // A rewrite (reanalyze) from a report that does not carry the tag keeps it, so the report stays out.
+    await store.updateReport(oldReport.report);
+    expect(await listed(old, false)).toEqual([]);
+    expect(await store.loadReport(old)).toMatchObject({ source: 'scan' });
+    // A report measured by hand is untouched by all of it.
+    const manual = freshId();
+    const manualReport = storedReport(manual);
+    await store.saveReport(manualReport.report, manualReport.runs);
+    expect(await listed(manual, false)).toEqual([manual]);
+  });
+
   describe('the UI server on MongoDB', () => {
     let app: FastifyInstance;
     let calls = 0;

@@ -19,10 +19,13 @@ export function Settings({
   data,
   activePages,
   onSave,
+  onTagReports,
 }: {
   data: ScanState;
   activePages: number | undefined;
   onSave: (body: Partial<SettingsDraft>) => Promise<boolean>;
+  /** Tags the scan reports saved before tagging existed (item 5). */
+  onTagReports: () => Promise<{ found: number; tagged: number }>;
 }) {
   const { settings } = data;
   const saved = draftOf(settings);
@@ -161,6 +164,58 @@ export function Settings({
         {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Defaults, never changed.'}{' '}
         {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : 'Issue flow off (no GITHUB_ISSUES_TOKEN).'}
       </p>
+      <TagOldReports onTag={onTagReports} />
     </form>
+  );
+}
+
+/**
+ * Scan reports are kept out of the report list from the day they are saved. Reports the scan saved
+ * before that are tagged here, once: it only marks them (nothing is deleted) and is safe to run again.
+ * A settings row like the others; the full result is on hover, a short one shown.
+ */
+function TagOldReports({ onTag }: { onTag: () => Promise<{ found: number; tagged: number }> }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ short: string; full: string } | null>(null);
+  async function tag() {
+    setBusy(true);
+    setResult(null);
+    try {
+      const { found, tagged } = await onTag();
+      setResult(
+        tagged === 0
+          ? { short: 'Nothing to tag', full: `All ${found} scan reports were already out of the report list.` }
+          : { short: `Tagged ${tagged}`, full: `Took ${tagged} old scan report${tagged === 1 ? '' : 's'} out of the report list.` },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setResult({ short: 'Could not tag', full: message });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="scan-setting">
+      <span className="scan-setting-name">Scan reports</span>
+      <div className="scan-setting-controls">
+        <span className="scan-setting-inline" title="Kept out of the report list from the day they are saved. Show scan reports in the sidebar brings them back.">
+          Hidden from the report list
+        </span>
+        <button
+          className="button button-quiet button-compact"
+          type="button"
+          onClick={tag}
+          disabled={busy}
+          aria-busy={busy}
+          title="Also hide the scan reports saved before this. It only tags them, deletes nothing, and is safe to run again."
+        >
+          {busy && <span className="spinner spinner-small" aria-hidden="true" />}
+          Tag old ones
+        </button>
+        <span className="scan-setting-inline" role="status" title={result?.full}>
+          {result?.short}
+        </span>
+      </div>
+    </div>
   );
 }

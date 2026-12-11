@@ -307,6 +307,20 @@ export class DailyScan {
   }
 
   /** "Run now": today's scan, unless one already ran today. */
+  /**
+   * Tags the reports the daily scan saved before reports were tagged at save, so the report list leaves
+   * them out by default (item 5). Update only; a second run tags nothing. Null when the report store
+   * cannot tag (the file store builds its list from the reports themselves).
+   */
+  async tagOldScanReports(by: string): Promise<{ found: number; tagged: number } | null> {
+    const { reports, log } = this.options;
+    if (!reports.tagScanReports) return null;
+    const ids = await this.options.store.scanReportIds();
+    const tagged = await reports.tagScanReports(ids);
+    log.info(`daily scan: ${by} tagged ${tagged} old scan report(s) out of the report list (${ids.length} scan reports in all)`);
+    return { found: ids.length, tagged };
+  }
+
   async runNow(by: string): Promise<{ started: boolean; scanId: string; items: number; reason?: 'NO_PAGES' }> {
     const result = await this.createScan('manual', by);
     if (result.started) this.wake();
@@ -461,6 +475,8 @@ export class DailyScan {
       store: this.options.reports,
       fetchImpl: this.options.fetchImpl,
       sleepImpl: this.options.sleepImpl,
+      // Kept out of the report list by default: the scan view links each one.
+      source: 'scan',
     });
     // A page that returned 404 or could not be reached is measured once and stops: its numbers describe
     // an error page, so they must not enter the baseline or open a speed-drop issue.

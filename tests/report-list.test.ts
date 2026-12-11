@@ -134,9 +134,12 @@ describe('GET /reports, a page at a time', () => {
     // An id inside another id's text does not count: only the start.
     expect(matchesList({ reportId: 'x-2026-11-27T10', url: 'https://x.test/' }, { q: '2026-11-27' })).toBe(false);
     // The MongoDB filter: the start of the id, case-sensitive, so the reportId index serves it.
-    expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' } });
+    // Without `scans`, the filter also leaves out the daily scan's reports (item 5).
+    const noScans = { 'summary.source': { $ne: 'scan' } };
+    expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' }, ...noScans });
     const text = { $regex: 'a\\.b', $options: 'i' };
-    expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }] });
+    expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }], ...noScans });
+    expect(listFilter({ q: 'a.b', scans: true })).toEqual({ $or: [{ url: text }, { reportId: text }] });
   });
 
   it('refuses a limit out of range', async () => {
@@ -155,6 +158,51 @@ describe('the sidebar asks for one page', () => {
   it('builds the request path', () => {
     expect(reportsPath()).toBe('/reports?limit=50');
     expect(reportsPath({ q: 'zen class', before: IDS[2] })).toBe(`/reports?limit=50&before=${IDS[2]}&q=zen+class`);
+    expect(reportsPath({ scans: true })).toBe('/reports?limit=50&scans=1');
+    expect(reportsPath({ scans: false })).toBe('/reports?limit=50');
+  });
+});
+
+describe('daily scan reports in the report list (item 5)', () => {
+  const MANUAL = '2026-12-10T10-00-00Z-mobile-000001';
+  const SCAN = '2026-12-10T10-01-00Z-mobile-000002';
+  let scanDir: string;
+  let server: FastifyInstance;
+
+  beforeAll(async () => {
+    scanDir = await mkdtemp(path.join(tmpdir(), 'psi-api-scan-reports-'));
+    // Each report keeps its runs' own address, so a rebuild (/reanalyze) writes it back to the same place.
+    for (const [reportId, source] of [[MANUAL, undefined], [SCAN, 'scan']] as const) {
+      const runs = [makeReport({ fetchTime: reportId })];
+      const report = applyTargets(aggregateReports(runs, { reportId, runsRequested: 1 }));
+      await saveReport({ ...report, ...(source ? { source } : {}) }, runs, scanDir);
+    }
+    server = buildServer({ store: new FileStore(scanDir) });
+    await server.ready();
+  });
+
+  afterAll(async () => {
+    await server.close();
+    await rm(scanDir, { recursive: true, force: true });
+  });
+
+  it('leaves them out by default and shows them with scans=1, tagged in the list entry', async () => {
+    const plain = (await server.inject({ method: 'GET', url: '/reports' })).json();
+    expect(ids(plain)).toEqual([MANUAL]);
+    const all = (await server.inject({ method: 'GET', url: '/reports?scans=1' })).json();
+    expect(ids(all)).toEqual([SCAN, MANUAL]);
+    expect(all.reports[0]).toMatchObject({ reportId: SCAN, source: 'scan' });
+    expect(all.reports[1]).not.toHaveProperty('source');
+    expect((await server.inject({ method: 'GET', url: '/reports?scans=yes' })).statusCode).toBe(400);
+    // The report itself still opens by its id (the Daily scan view links it).
+    expect((await server.inject({ method: 'GET', url: `/report/${SCAN}` })).statusCode).toBe(200);
+  });
+
+  it('keeps a scan report one when /reanalyze rebuilds every report, and the sweep reaches it', async () => {
+    const swept = (await server.inject({ method: 'POST', url: '/reanalyze', payload: { all: true, save: true } })).json();
+    expect(swept.reanalyzed.map((row: { reportId: string }) => row.reportId).sort()).toEqual([MANUAL, SCAN]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports' })).json())).toEqual([MANUAL]);
+    expect(await new FileStore(scanDir).loadReport(SCAN)).toMatchObject({ source: 'scan' });
   });
 });
 

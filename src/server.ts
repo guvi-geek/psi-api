@@ -390,6 +390,8 @@ const reportsQuery = z.object({
   before: z.string().min(1).max(100).optional(),
   /** Only pages whose address contains this. */
   q: z.string().max(200).optional(),
+  /** `1`: the daily scan's reports too. Left out by default (item 5). */
+  scans: z.enum(['0', '1']).optional(),
 });
 
 const reanalyzeBody = z.object({
@@ -427,12 +429,14 @@ async function reanalyzeStored(store: ReportStore, reportIds: string[], save: bo
         rows.push({ reportId, delta: null, error: 'no stored report', saved: false });
         continue;
       }
-      const after = reanalyze(runs, {
+      const rebuilt = reanalyze(runs, {
         reportId,
         stat: before.stat,
         runsRequested: before.runsRequested,
         targets,
       });
+      // A daily scan report stays one: the rebuild comes from its runs, which do not carry the tag.
+      const after = before.source ? { ...rebuilt, source: before.source } : rebuilt;
       const delta = diffReanalyzed(before, after);
       if (save) await store.updateReport(after);
       rows.push({ reportId, delta, saved: save });
@@ -591,7 +595,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // `next` is the cursor for the following page: pass it as `before`; null when this is the last.
   app.get('/reports', async (req) => {
     const query = reportsQuery.parse(compact(req.query));
-    const page = await store.listSummaries({ limit: query.limit + 1, before: query.before, q: query.q?.trim() || undefined });
+    const page = await store.listSummaries({ limit: query.limit + 1, before: query.before, q: query.q?.trim() || undefined, scans: query.scans === '1' });
     const reports = page.slice(0, query.limit);
     return { reports, next: page.length > query.limit ? reports[reports.length - 1]!.reportId : null };
   });
@@ -621,7 +625,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         },
       });
     }
-    const page = await store.listSummaries({ limit: body.limit + 1, before: body.before });
+    // Every stored report, the daily scan's too: the list hides those by default (item 5).
+    const page = await store.listSummaries({ limit: body.limit + 1, before: body.before, scans: true });
     const ids = page.slice(0, body.limit).map((summary) => summary.reportId);
     const next = page.length > body.limit ? ids[ids.length - 1]! : null;
     return reply.send({ reanalyzed: await reanalyzeStored(store, ids, body.save), next });

@@ -348,6 +348,8 @@ export interface RunFailure {
 
 export interface AggregatedReport {
   reportId: string;
+  /** `scan`: saved by the daily scan, and kept out of the report list by default. Missing: measured by hand. */
+  source?: 'scan';
   url: string;
   finalUrl: string;
   strategy: Strategy;

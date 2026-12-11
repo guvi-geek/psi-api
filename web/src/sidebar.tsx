@@ -7,6 +7,9 @@ import { formatWhen, groupReports, measuredAt, pathOf, reportsPath, scoreBand, t
 
 type Page = { reports: ReportRow[]; next: string | null };
 
+/** Where the "Show scan reports" choice is remembered in this browser. */
+const SHOW_SCANS_KEY = 'psi.showScanReports';
+
 /**
  * The CLI's --list: stored reports by host, newest first, a page at a time.
  * The filter asks the server, so it finds reports that are not loaded yet.
@@ -15,6 +18,24 @@ type Page = { reports: ReportRow[]; next: string | null };
 export function Sidebar({ activeId, version, scanActive = false }: { activeId?: string; version: number; scanActive?: boolean }) {
   const [query, setQuery] = useState('');
   const [search, setSearch] = useState('');
+  // The daily scan's reports (about 50 a day) stay out of the list unless shown. Remembered per
+  // browser; storage can be blocked, which only means the toggle starts off.
+  const [showScans, setShowScans] = useState(false);
+  useEffect(() => {
+    try {
+      setShowScans(localStorage.getItem(SHOW_SCANS_KEY) === '1');
+    } catch {
+      /* no storage: off */
+    }
+  }, []);
+  function toggleScans(on: boolean) {
+    setShowScans(on);
+    try {
+      localStorage.setItem(SHOW_SCANS_KEY, on ? '1' : '0');
+    } catch {
+      /* no storage: this visit only */
+    }
+  }
   // `generation` is the first-page load this list came from; its `next` cursor belongs to that load.
   const [list, setList] = useState<{ reports: ReportRow[]; next: string | null; generation: number } | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
@@ -37,7 +58,7 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
     // A newer search cancels this request in the browser, so its late answer is ignored.
     // The query itself still runs on the server, stopped after 2 seconds at most.
     const request = new AbortController();
-    api<Page>(reportsPath({ q: search }), { signal: request.signal })
+    api<Page>(reportsPath({ q: search, scans: showScans }), { signal: request.signal })
       .then((page) => {
         if (!live) return;
         setList({ reports: page.reports, next: page.next, generation: loading });
@@ -55,7 +76,7 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
       live = false;
       request.abort();
     };
-  }, [search, version]);
+  }, [search, version, showScans]);
 
   async function loadMore() {
     // A list waiting for a newer first page: its cursor would skip or repeat reports.
@@ -63,7 +84,7 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
     const asked = list.generation;
     setLoadingMore(true);
     try {
-      const page = await api<Page>(reportsPath({ q: search, before: list.next }));
+      const page = await api<Page>(reportsPath({ q: search, before: list.next, scans: showScans }));
       if (generation.current !== asked) return;
       setList((current) => ({ reports: [...(current?.reports ?? []), ...page.reports], next: page.next, generation: asked }));
     } catch (caught) {
@@ -103,6 +124,9 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
           onChange={(event) => setQuery(event.target.value)}
         />
       )}
+      <label className="sidebar-toggle muted" title="The daily scan saves about 50 reports a day; the Daily scan view links each one">
+        <input type="checkbox" checked={showScans} onChange={(event) => toggleScans(event.target.checked)} /> Show scan reports
+      </label>
       {error && <p className="muted">{error.message}</p>}
       {list && reports.length === 0 && <p className="muted">{search ? 'No report matches.' : 'Pages you measure are saved here.'}</p>}
 
