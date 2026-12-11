@@ -694,11 +694,13 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
     .then((scanOff) => {
       const store = new MongoStore();
       const scanOffReason = scanOff ?? undefined;
-      // A bad GITHUB_ISSUES_REPO turns only the issue flow off; reports and the UI keep working.
+      // A bad GITHUB_ISSUES_REPO turns only the issue flow off; reports and the UI keep working. A bad
+      // optional issue setting only warns (logged below, with the flow's other start-up lines).
       let issues: ReturnType<typeof issueClientFromEnv> = null;
       let issuesError: string | null = null;
+      const issuesWarnings: string[] = [];
       try {
-        issues = issueClientFromEnv();
+        issues = issueClientFromEnv(process.env, fetch, (message) => issuesWarnings.push(message));
       } catch (error) {
         issuesError = error instanceof Error ? error.message : String(error);
       }
@@ -744,6 +746,7 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
           setInterval(() => void sync(), SUMMARY_SYNC_MS).unref();
           // The daily scan (#20): a tick a minute, next to the summary sync.
           if (scan) {
+            for (const warning of issuesWarnings) app.log.warn(`perf issues: ${warning}`);
             if (issuesError) app.log.warn(`the perf issue flow is off: ${issuesError}. Drops still show in the Daily scan view.`);
             else if (!issues) app.log.warn('the perf issue flow is off: GITHUB_ISSUES_TOKEN is not set. Drops still show in the Daily scan view.');
             scan.start();

@@ -628,15 +628,38 @@ describe('the issue owner and the changes window (item 1)', () => {
     expect(set.assignee).toBe('Some-Owner');
     expect(set.changes).toEqual({ repo: 'guvi-geek/site', branch: 'release/2026' });
     expect(issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: '' })!.assignee).toBeNull();
-    for (const [name, value, message] of [
-      ['GITHUB_ISSUES_ASSIGNEE', 'two words', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login/],
-      ['GITHUB_ISSUES_ASSIGNEE', 'bad--login', /GITHUB_ISSUES_ASSIGNEE/],
-      ['GITHUB_CHANGES_REPO', 'not a repo', /GITHUB_CHANGES_REPO must be owner\/name/],
-      ['GITHUB_CHANGES_BRANCH', 'a b', /GITHUB_CHANGES_BRANCH must be a branch name/],
-      ['GITHUB_CHANGES_BRANCH', '../x', /GITHUB_CHANGES_BRANCH/],
+  });
+
+  it('warns about a bad optional setting and uses its default, so drop issues still open (PR #24 review)', () => {
+    for (const [name, value, message, expected] of [
+      ['GITHUB_ISSUES_ASSIGNEE', 'owner@guvi.in', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login, not "owner@guvi.in": drop issues open without an owner/, { assignee: null }],
+      ['GITHUB_ISSUES_ASSIGNEE', 'two words', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login/, { assignee: null }],
+      ['GITHUB_ISSUES_ASSIGNEE', 'bad--login', /GITHUB_ISSUES_ASSIGNEE/, { assignee: null }],
+      ['GITHUB_CHANGES_REPO', 'not a repo', /GITHUB_CHANGES_REPO must be owner\/name, not "not a repo": the commit link uses guvi-geek\/qwik-guvi/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
+      ['GITHUB_CHANGES_BRANCH', 'a b', /GITHUB_CHANGES_BRANCH must be a branch name, not "a b": the commit link uses main/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
+      ['GITHUB_CHANGES_BRANCH', '../x', /GITHUB_CHANGES_BRANCH/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
     ] as const) {
-      expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', [name]: value })).toThrow(message);
+      const warnings: string[] = [];
+      const client = issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', [name]: value }, fetch, (warning) => warnings.push(warning));
+      // The client is still made: the issue flow stays on, with the default for that one setting.
+      expect(client).not.toBeNull();
+      expect(client).toMatchObject({ repo: 'guvi-geek/psi-api', ...expected });
+      expect(warnings).toEqual([expect.stringMatching(message)]);
     }
+    // One bad setting does not throw away the good ones.
+    const mixed = issueClientFromEnv(
+      { GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'G-Jagadeesan', GITHUB_CHANGES_REPO: 'guvi-geek/site', GITHUB_CHANGES_BRANCH: 'a b' },
+      fetch,
+      () => undefined,
+    )!;
+    expect(mixed).toMatchObject({ assignee: 'G-Jagadeesan', changes: { repo: 'guvi-geek/site', branch: 'main' } });
+    // Good values give no warning; without a callback a bad one is quiet, never a throw.
+    const none: string[] = [];
+    issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'G-Jagadeesan' }, fetch, (warning) => none.push(warning));
+    expect(none).toEqual([]);
+    expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'two words' })).not.toThrow();
+    // Only where issues open stays required to be well formed: without it there is no issue flow.
+    expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_REPO: 'not a repo' })).toThrow(/GITHUB_ISSUES_REPO must be owner\/name/);
   });
 
   it('assigns the owner, and opens unassigned (keeping the label) when GitHub refuses the login', async () => {

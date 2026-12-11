@@ -44,20 +44,32 @@ const BRANCH = /^(?!\/)(?!.*\.\.)(?!.*\/$)[\w./-]+$/;
  * - GITHUB_ISSUES_ASSIGNEE: the owner's GitHub login, assigned to every new drop issue (default: none).
  * - GITHUB_CHANGES_REPO and GITHUB_CHANGES_BRANCH: the website's repository and branch, for the
  *   commit link in a drop issue (default guvi-geek/qwik-guvi, main).
- * A malformed value throws: the server then turns only the issue flow off and says why.
+ *
+ * A malformed GITHUB_ISSUES_REPO throws: the server then turns the issue flow off and says why, since
+ * there is nowhere to open issues. A malformed value in one of the three optional settings only costs
+ * that extra: `warn` says so, and its default is used (no owner, guvi-geek/qwik-guvi, main), so drop
+ * issues still open and close. A typo in an extra must never stop the issues themselves.
  */
-export function issueClientFromEnv(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): IssueClient | null {
+export function issueClientFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  warn: (message: string) => void = () => undefined,
+): IssueClient | null {
   const token = env.GITHUB_ISSUES_TOKEN?.trim();
   if (!token) return null;
   // "@name" is how people write a login: take it as the login.
-  const assignee = env.GITHUB_ISSUES_ASSIGNEE?.trim().replace(/^@/, '') || null;
-  if (assignee !== null && !LOGIN.test(assignee)) throw new Error(`GITHUB_ISSUES_ASSIGNEE must be a GitHub login, not "${assignee}"`);
-  const changes: ChangesRepo = {
-    repo: env.GITHUB_CHANGES_REPO?.trim() || DEFAULT_CHANGES.repo,
-    branch: env.GITHUB_CHANGES_BRANCH?.trim() || DEFAULT_CHANGES.branch,
-  };
-  if (!REPO.test(changes.repo)) throw new Error(`GITHUB_CHANGES_REPO must be owner/name, not "${changes.repo}"`);
-  if (!BRANCH.test(changes.branch)) throw new Error(`GITHUB_CHANGES_BRANCH must be a branch name, not "${changes.branch}"`);
+  let assignee = env.GITHUB_ISSUES_ASSIGNEE?.trim().replace(/^@/, '') || null;
+  if (assignee !== null && !LOGIN.test(assignee)) {
+    warn(`GITHUB_ISSUES_ASSIGNEE must be a GitHub login, not "${assignee}": drop issues open without an owner`);
+    assignee = null;
+  }
+  const changes: ChangesRepo = { ...DEFAULT_CHANGES };
+  const repo = env.GITHUB_CHANGES_REPO?.trim();
+  if (repo && REPO.test(repo)) changes.repo = repo;
+  else if (repo) warn(`GITHUB_CHANGES_REPO must be owner/name, not "${repo}": the commit link uses ${DEFAULT_CHANGES.repo}`);
+  const branch = env.GITHUB_CHANGES_BRANCH?.trim();
+  if (branch && BRANCH.test(branch)) changes.branch = branch;
+  else if (branch) warn(`GITHUB_CHANGES_BRANCH must be a branch name, not "${branch}": the commit link uses ${DEFAULT_CHANGES.branch}`);
   return new GitHubIssues(token, env.GITHUB_ISSUES_REPO?.trim() || DEFAULT_ISSUES_REPO, fetchImpl, { assignee, changes });
 }
 
