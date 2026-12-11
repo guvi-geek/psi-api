@@ -147,6 +147,28 @@ describe('runPsiCall', () => {
     expect(delays).toEqual([750, 1500]);
   });
 
+  it('calls onCall once for each request sent, retries included, and never fails on it (item 7)', async () => {
+    let sent = 0;
+    const fetchImpl = (async () => {
+      sent += 1;
+      return sent < 3 ? fakeResponse(PSI_ERROR_BODY, { status: 503 }) : fakeResponse(fixtureRaw);
+    }) as unknown as typeof fetch;
+    let counted = 0;
+    await runPsiCall({ url: 'https://example.com', fetchImpl, sleepImpl: noSleep, randomImpl: fixedRandom, onCall: () => (counted += 1) });
+    expect(sent).toBe(3);
+    expect(counted).toBe(3);
+    // A hook that throws: the call still returns its result.
+    const result = await runPsiCall({
+      url: 'https://example.com',
+      fetchImpl: (async () => fakeResponse(fixtureRaw)) as unknown as typeof fetch,
+      sleepImpl: noSleep,
+      onCall: () => {
+        throw new Error('count failed');
+      },
+    });
+    expect(result.attempts).toBe(1);
+  });
+
   it('retries 5xx responses', async () => {
     let calls = 0;
     const fetchImpl = (async () => {

@@ -38,6 +38,9 @@ export interface Health {
   status: string;
   apiKeyConfigured: boolean;
   activeJobs: number;
+  /** PSI requests the server sent today (India day). Null when not counted; missing from an older server. */
+  psiCallsToday?: number | null;
+  psiDailyQuota?: number;
 }
 
 export interface Job {

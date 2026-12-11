@@ -5,8 +5,8 @@
  * opened once when the UI server starts. No other file creates a client, and
  * the CLI never imports this file: it keeps its reports as files.
  *
- * The wrapper below plays the part of mongo-orm.php: insert, read and `$set`
- * updates only. GUVI bans destructive database operations, so it has no
+ * The wrapper below plays the part of mongo-orm.php: insert, read, `$set`
+ * updates and `$inc` counters only. GUVI bans destructive database operations, so it has no
  * delete, drop, replace or `$unset`. Every call names its own database and
  * collection, so no query can run against a collection an earlier call chose.
  *
@@ -106,6 +106,21 @@ export async function update<T extends Document>(
   return options.multi
     ? target.updateMany(filter, change, { upsert: options.upsert ?? false })
     : target.updateOne(filter, change, { upsert: options.upsert ?? false });
+}
+
+/** Adds to counters (`$inc`), with `set` fields beside them. With upsert, a missing document starts from 0. */
+export async function increment<T extends Document>(
+  db: string,
+  name: string,
+  filter: Filter<T>,
+  inc: Record<string, number>,
+  set: Partial<T> = {},
+  options: { upsert?: boolean } = {},
+) {
+  if (Object.keys(inc).length === 0) throw new Error('increment needs at least one counter');
+  const change: Document = { $inc: inc };
+  if (Object.keys(set).length > 0) change.$set = set;
+  return collection<T>(db, name).updateOne(filter, change, { upsert: options.upsert ?? false });
 }
 
 /** guvi-unified's atomicUpsert: `data` only when the document is new, `setFields` always. */

@@ -14,11 +14,30 @@ function HealthBadge() {
   const { data, error } = useApi<Health>('/health');
   if (error) return <span className="badge badge-bad" title={error.message}>Server not responding</span>;
   if (!data) return <span className="badge">Connecting</span>;
-  return data.apiKeyConfigured ? (
-    <span className="badge badge-good">API key set</span>
-  ) : (
-    <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
-      No API key
+  return (
+    <>
+      <PsiCallsToday health={data} />
+      {data.apiKeyConfigured ? (
+        <span className="badge badge-good">API key set</span>
+      ) : (
+        <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
+          No API key
+        </span>
+      )}
+    </>
+  );
+}
+
+/** Today's PSI requests against the daily quota (item 7). Nothing when the server does not count them. */
+function PsiCallsToday({ health }: { health: Health }) {
+  const calls = health.psiCallsToday;
+  if (typeof calls !== 'number' || typeof health.psiDailyQuota !== 'number') return null;
+  return (
+    <span
+      className="badge"
+      title="PSI requests this server sent today (India day), retries included, counted when the page loaded. The CLI's calls are not counted."
+    >
+      PSI calls today: {calls.toLocaleString('en-US')} of {health.psiDailyQuota.toLocaleString('en-US')}
     </span>
   );
 }
