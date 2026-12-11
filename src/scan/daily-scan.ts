@@ -354,7 +354,11 @@ export class DailyScan {
         if (run?.status === 'running') continue;
         if (!run && now.getTime() < stallDeadline(alert.scanId, settings.timeIst, hours).getTime() + 24 * 3600 * 1000) continue;
         try {
-          await issues.comment(alert.issueNumber!, stallEndComment(alert.scanId, run));
+          // Once: when the close fails, the next tick tries the close again without a second comment (code review #1).
+          if (!alert.endCommentedAt) {
+            await issues.comment(alert.issueNumber!, stallEndComment(alert.scanId, run));
+            await store.markAlertCommented(alert.scanId, now);
+          }
           await issues.close(alert.issueNumber!);
           await store.markAlertClosed(alert.scanId, now);
           log.info(`daily scan ${alert.scanId}: closed late-scan issue #${alert.issueNumber}`);
@@ -384,6 +388,8 @@ export class DailyScan {
     // Finished before its deadline and reopened after it, by Retry or a late second run: it was on time, so it is
     // not late now (code review #4). Reopened before the deadline, it is judged as any running scan, so a Retry
     // that hangs still raises an alert. A run reopened by older code (no reopenedAt) counts as reopened late.
+    // Deploy day only (code review #6): a run that finished before this code was deployed has no firstFinishedAt,
+    // so a Retry of it after its deadline is judged as a running scan and can open one alert, closed when it finishes.
     const deadline = stallDeadline(day, settings.timeIst, hours).getTime();
     if (
       run?.firstFinishedAt &&
