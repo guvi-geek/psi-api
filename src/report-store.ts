@@ -87,8 +87,9 @@ export interface ListOptions {
 /** The list filter both stores apply, so a page reads the same from files and MongoDB. */
 export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url' | 'source'>, options: ListOptions): boolean {
   if (options.before !== undefined && !(summary.reportId < options.before)) return false;
-  // Daily scan reports only when asked for, as MongoStore filters them.
-  if (!options.scans && summary.source === 'scan') return false;
+  // Daily scan reports only when asked for, as MongoStore filters them; a search shaped like a report id
+  // finds its report either way (an id pasted from an issue is often a scan report's).
+  if (!options.scans && summary.source === 'scan' && !(options.q && idPrefix(options.q) !== null)) return false;
   if (options.q) {
     // The start of the report id for a search shaped like one (#18), as MongoStore matches it.
     const prefix = idPrefix(options.q);
