@@ -51,6 +51,8 @@ describe('the digest text', () => {
       { url, strategy: 'mobile' as const, group: url.endsWith('blog') ? 'B' : 'A' },
       { url, strategy: 'desktop' as const, group: url.endsWith('blog') ? 'B' : 'A' },
     ]),
+    // Last week's digest opened Monday 7 Dec at 09:01 IST.
+    issuesSince: new Date('2026-12-07T03:31:00Z'),
     issuesOpened: [{ issueNumber: 41, issueUrl: 'https://github.com/o/r/issues/41', url: page('courses'), strategy: 'mobile', openScanId: '2026-12-13' }],
     issuesClosed: [],
     issuesOpen: [{ issueNumber: 41, issueUrl: 'https://github.com/o/r/issues/41', url: page('courses'), strategy: 'mobile', openScanId: '2026-12-13' }],
@@ -79,15 +81,16 @@ describe('the digest text', () => {
 
   it('lists the perf issues, the late scans and the PSI calls per day, and links last week\'s digest', () => {
     const body = digestBody(base, 'https://ui.test/');
-    expect(body).toContain('- Opened in these 7 days: 1\n  - [#41](https://github.com/o/r/issues/41) /courses (mobile), drop on 2026-12-13');
-    expect(body).toContain('- Closed in these 7 days: none');
+    // From last week's digest, not from Tuesday: an issue opened after it on its Monday is here (code review #2).
+    expect(body).toContain('- Opened since 2026-12-07 09:01 IST: 1\n  - [#41](https://github.com/o/r/issues/41) /courses (mobile), drop on 2026-12-13');
+    expect(body).toContain('- Closed since 2026-12-07 09:01 IST: none');
     expect(body).toContain('**Late scans:** 1\n\n- [#40](https://github.com/o/r/issues/40) for 2026-12-10 (closed)');
     expect(body).toContain('| 2026-12-09 | 1,250 |');
     // A day with no count is 0.
     expect(body).toContain('| 2026-12-14 | 0 |');
     expect(body).toContain('1,650 in all; the busiest day used 1,250 of the daily quota of 25,000.');
     expect(body).toContain('- Daily scan view: https://ui.test/#/scan');
-    expect(body).toContain("- Last week's digest: #39, closed now.");
+    expect(body).toContain("- Last week's digest: #39, which closes as this one opens.");
   });
 
   it('says so when nothing was counted, there were no late scans, no results and no earlier digest', () => {
@@ -97,5 +100,10 @@ describe('the digest text', () => {
     expect(body).toContain('**Late scans:** none.');
     expect(body).toContain('**PSI calls:** not counted in these 7 days.');
     expect(body).not.toContain("Last week's digest");
+  });
+
+  it('tells a week with no PSI calls from one before the counter existed (code review #5)', () => {
+    expect(digestBody({ ...base, psiCalls: [] }, 'https://ui.test')).toContain('**PSI calls:** none in these 7 days (daily quota 25,000).');
+    expect(digestBody({ ...base, psiCalls: null }, 'https://ui.test')).toContain('**PSI calls:** not counted in these 7 days. The server counts them from now on');
   });
 });

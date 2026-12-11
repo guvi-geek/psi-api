@@ -495,7 +495,7 @@ export class ScanStore {
    */
   async digestReads(days: { from: string; to: string; itemsFrom: string }, times: { start: Date; end: Date }) {
     const issue = { projection: { issueNumber: 1, issueUrl: 1, url: 1, strategy: 1, openScanId: 1 } };
-    const [runs, items, opened, closed, open, alerts, calls] = await Promise.all([
+    const [runs, items, opened, closed, open, alerts, calls, before] = await Promise.all([
       find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $gte: days.from, $lte: days.to } } as Filter<ScanRun>, { projection: { scanId: 1, status: 1, total: 1 } }),
       find<ScanItem>(
         this.db,
@@ -508,8 +508,10 @@ export class ScanStore {
       find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open' }, issue),
       find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { scanId: { $gte: days.from, $lte: days.to }, issueNumber: { $ne: null } } as Filter<ScanAlert>),
       find<{ _id: string; calls: number }>(this.db, PSI_CALLS_COLLECTION, { _id: { $gte: days.from, $lte: days.to } }),
+      // Any day counted before these: the counter was on, so a week with none counted had no calls.
+      find<{ _id: string }>(this.db, PSI_CALLS_COLLECTION, { _id: { $lt: days.from } }, { projection: { _id: 1 }, limit: 1 }),
     ]);
-    return { runs, items, opened, closed, open, alerts, calls };
+    return { runs, items, opened, closed, open, alerts, calls, counted: before.length > 0 };
   }
 
   /** Gives back a claim whose issue could not be opened, so the next tick tries again. */

@@ -42,7 +42,7 @@ import {
   type ItemMetrics,
 } from './rules.js';
 import type { PageGroup, ScanItem, ScanRun, ScanSettings, ScanStore } from './scan-store.js';
-import { DIGEST_LABEL, digestBody, digestDays, digestTitle, isoWeek, weekMonday, type DigestIssue } from './digest.js';
+import { addDays, DIGEST_LABEL, DIGEST_SETTLE_MS, digestBody, digestDays, digestTitle, isoWeek, weekMonday, type DigestIssue } from './digest.js';
 import { DEFAULT_PSI_DAILY_QUOTA } from '../psi-calls.js';
 
 export const TICK_MS = 60 * 1000;
@@ -363,7 +363,15 @@ export class DailyScan {
     // next Monday's, not one opened at once over days the scan was off.
     if (settings.enabledAt && new Date(settings.enabledAt).getTime() > scanTime) return;
     const run = await store.run(monday);
-    const finished = run !== null && run.total > 0 && run.status !== 'running';
+    // Finished, and settled (code review #3): no second run of Monday still waiting, and done for a while, as
+    // a second run queued as it finished, or a Retry, reopens it at once.
+    const finished =
+      run !== null &&
+      run.total > 0 &&
+      run.status !== 'running' &&
+      run.finishedAt !== null &&
+      now.getTime() >= new Date(run.finishedAt).getTime() + DIGEST_SETTLE_MS &&
+      (await store.progress(monday)).secondRuns === 0;
     const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
     if (!finished && now.getTime() < stallDeadline(monday, settings.timeIst, hours).getTime()) return;
     const record = await store.digest(monday);
@@ -423,11 +431,13 @@ export class DailyScan {
   private async digestData(monday: string, now: Date, settings: Pick<ScanSettings, 'strategies'>) {
     const { store } = this.options;
     const days = digestDays(monday);
-    const start = new Date(Date.parse(`${days.from}T00:00:00+05:30`));
-    const [reads, pages, previous] = await Promise.all([
+    const previous = await store.lastDigestBefore(monday);
+    const lastWeek = previous && previous.monday === addDays(monday, -7) ? previous : null;
+    // From last week's digest (code review #2): an issue opened or closed after it on its Monday is in this one.
+    const start = lastWeek?.openedAt ? new Date(lastWeek.openedAt) : new Date(Date.parse(`${days.from}T00:00:00+05:30`));
+    const [reads, pages] = await Promise.all([
       store.digestReads({ from: days.from, to: days.to, itemsFrom: days.previousFrom }, { start, end: now }),
       store.pages(),
-      store.lastDigestBefore(monday),
     ]);
     const issue = (doc: DigestIssue): DigestIssue => ({ issueNumber: doc.issueNumber, issueUrl: doc.issueUrl, url: doc.url, strategy: doc.strategy, openScanId: doc.openScanId });
     return {
@@ -435,13 +445,15 @@ export class DailyScan {
       runs: reads.runs.map((run) => ({ scanId: run.scanId, status: run.status, total: run.total })),
       items: reads.items.map((item) => ({ scanId: item.scanId, url: item.url, strategy: item.strategy, group: item.group, verdict: item.verdict ?? null })),
       expected: pages.filter((page) => page.active).flatMap((page) => settings.strategies.map((strategy) => ({ url: page.url, strategy, group: page.group }))),
+      issuesSince: start,
       issuesOpened: reads.opened.map(issue),
       issuesClosed: reads.closed.map(issue),
       issuesOpen: reads.open.map(issue),
       alerts: reads.alerts.map((alert) => ({ scanId: alert.scanId, issueNumber: alert.issueNumber!, issueUrl: alert.issueUrl ?? '', state: alert.state })),
-      psiCalls: reads.calls.length > 0 ? reads.calls.map((day) => ({ day: day._id, calls: day.calls })) : null,
+      psiCalls: reads.calls.length > 0 || reads.counted ? reads.calls.map((day) => ({ day: day._id, calls: day.calls })) : null,
       psiDailyQuota: this.options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA,
-      previousDigest: previous?.issueNumber ?? null,
+      // Named only while it is last week's and open (code review #4).
+      previousDigest: lastWeek?.state === 'open' ? lastWeek.issueNumber : null,
     };
   }
 

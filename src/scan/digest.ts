@@ -4,11 +4,16 @@
  * It uses psi-api's own data only (scan results, perf issues, late-scan alerts, PSI calls): no website text.
  */
 import type { Strategy } from '../types.js';
-import { istDate, pathOf, type Verdict } from './rules.js';
+import { istDate, istTime, pathOf, type Verdict } from './rules.js';
 
 export const DIGEST_LABEL = 'scan-digest';
 /** The days a digest covers: Tuesday to Monday, the Monday it opens on included. */
 export const DIGEST_DAYS = 7;
+/**
+ * How long Monday's scan must stay finished before the digest opens (code review #3): a second run queued
+ * as the scan finishes, or a Retry, reopens it within moments, and its results belong in this digest.
+ */
+export const DIGEST_SETTLE_MS = 10 * 60 * 1000;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -67,15 +72,23 @@ export interface DigestData {
   items: DigestItem[];
   /** The pages on now, once per strategy the scan runs: a pair with no result this week is listed. */
   expected: Array<{ url: string; strategy: Strategy; group: string }>;
+  /**
+   * Where "opened" and "closed" start: when last week's digest opened, so an issue between that digest and
+   * Tuesday is in this one (code review #2); Tuesday 00:00 IST when there was none last week.
+   */
+  issuesSince: Date;
   issuesOpened: DigestIssue[];
   issuesClosed: DigestIssue[];
   issuesOpen: DigestIssue[];
   /** Late-scan alerts (item 4) for days of this week. */
   alerts: Array<{ scanId: string; issueNumber: number; issueUrl: string; state: string }>;
-  /** PSI calls counted per day (item 7). Null when none was counted this week (before the counter existed). */
+  /**
+   * PSI calls counted per day (item 7): empty when none was counted these 7 days. Null when none was ever
+   * counted up to them (the days before the counter existed).
+   */
   psiCalls: Array<{ day: string; calls: number }> | null;
   psiDailyQuota: number;
-  /** Last week's digest issue, closed when this one opens. */
+  /** Last week's digest issue while it is still open: it closes as this one opens. Null otherwise. */
   previousDigest: number | null;
 }
 
@@ -170,9 +183,10 @@ export function digestBody(data: DigestData, publicUrl: string): string {
     lines.push(`- ${title}: ${issues.length === 0 ? 'none' : issues.length}`);
     for (const issue of [...issues].sort((a, b) => a.issueNumber - b.issueNumber)) lines.push(issueLine(issue));
   };
+  const since = `${istDate(data.issuesSince)} ${istTime(data.issuesSince)} IST`;
   lines.push('**Perf issues**', '');
-  issueList('Opened in these 7 days', data.issuesOpened);
-  issueList('Closed in these 7 days', data.issuesClosed);
+  issueList(`Opened since ${since}`, data.issuesOpened);
+  issueList(`Closed since ${since}`, data.issuesClosed);
   issueList('Open now', data.issuesOpen);
   lines.push('');
 
@@ -191,6 +205,8 @@ export function digestBody(data: DigestData, publicUrl: string): string {
   const quota = data.psiDailyQuota.toLocaleString('en-US');
   if (!data.psiCalls) {
     lines.push(`**PSI calls:** not counted in these 7 days. The server counts them from now on, against a daily quota of ${quota}.`, '');
+  } else if (data.psiCalls.length === 0) {
+    lines.push(`**PSI calls:** none in these 7 days (daily quota ${quota}).`, '');
   } else {
     const calls = new Map(data.psiCalls.map((day) => [day.day, day.calls]));
     lines.push('**PSI calls** (the server only, retries included)', '', '| Day | Calls |', '|---|---|');
@@ -206,7 +222,7 @@ export function digestBody(data: DigestData, publicUrl: string): string {
   }
 
   lines.push(`- Daily scan view: ${publicUrl.replace(/\/+$/, '')}/#/scan`);
-  if (data.previousDigest !== null) lines.push(`- Last week's digest: #${data.previousDigest}, closed now.`);
+  if (data.previousDigest !== null) lines.push(`- Last week's digest: #${data.previousDigest}, which closes as this one opens.`);
   lines.push('', "This issue closes when next week's digest opens.");
   return lines.join('\n');
 }

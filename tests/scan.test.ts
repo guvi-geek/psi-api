@@ -17,7 +17,7 @@ import { FileStore, type ReportStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import type { IssueClient } from '../src/scan/github.js';
-import { istDate, nextDay, type ItemMetrics } from '../src/scan/rules.js';
+import { istDate, istTime, nextDay, type ItemMetrics } from '../src/scan/rules.js';
 import { addDays, isoWeek, weekMonday } from '../src/scan/digest.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
 
@@ -642,15 +642,21 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
     const monday = await scanDay(scan, 4, 40, 40, 'FAIL');
     expect(monday).toBe(addDays(m, 7));
-    await scan.tick();
     const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    // Just finished: it waits, as a second run or a Retry may reopen the scan at once (code review #3).
+    await scan.tick();
+    expect(digests()).toEqual([]);
+    clock = new Date(clock.getTime() + 10 * 60 * 1000);
+    await scan.tick();
     expect(digests()).toHaveLength(1);
+    const firstOpenedAt = clock;
     const [digest] = digests();
     expect(digest).toMatchObject({ title: `Weekly scan digest: ${addDays(m, 1)} to ${monday}`, assignees: ['perf-owner'] });
     expect(digest!.body).toContain('| A | mobile | 0 | 1 | -1 |');
     expect(digest!.body).toContain(`Failing now, passing the week before: ${new URL(url).pathname} (mobile).`);
     expect(digest!.body).toContain(`${new URL(url).pathname} (mobile), drop on ${dropDay}`);
-    expect(digest!.body).toContain('**PSI calls:** not counted in these 7 days.');
+    // "Not counted" or "none": other test runs leave counted days in the shared test database.
+    expect(digest!.body).toMatch(/\*\*PSI calls:\*\* (not counted|none) in these 7 days/);
     expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: isoWeek(monday) });
     const first = 100 + issues.opened.indexOf(digest!) + 1;
     // One a week: later ticks that week open no other.
@@ -660,9 +666,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // The Monday after: its digest opens and links last week's, which closes.
     const next = await scanDay(scan, 5, 40, 40, 'FAIL');
     expect(weekMonday(clock)).toBe(next);
+    clock = new Date(clock.getTime() + 10 * 60 * 1000);
     await scan.tick();
     expect(digests()).toHaveLength(2);
-    expect(digests()[1]!.body).toContain(`- Last week's digest: #${first}, closed now.`);
+    expect(digests()[1]!.body).toContain(`- Last week's digest: #${first}, which closes as this one opens.`);
+    // Its issues start where last week's digest ended (code review #2).
+    expect(digests()[1]!.body).toContain(`- Opened since ${istDate(firstOpenedAt)} ${istTime(firstOpenedAt)} IST`);
     expect(issues.closed).toContain(first);
     expect(await store.digest(monday)).toMatchObject({ state: 'closed' });
   });
