@@ -670,6 +670,17 @@ describe('the late-scan alert (item 4)', () => {
     expect(body).toContain('Running longest: https://www.guvi.in/ (mobile), since 2026-12-10 07:30 IST, lease until 2026-12-10 07:40 IST');
     expect(body).toContain('- Daily scan view: https://ui.test/#/scan');
     expect(body).toContain('The server cannot report its own downtime');
+    // Every daily item has its result and only second runs hold the scan open (review #6): not "stuck at 50 of 50".
+    const onSecondRuns = {
+      ...stuck,
+      run: { ...stuck.run, done: 48, failed: 2, waiting: 0, secondRuns: 1 },
+      oldestRunning: { ...stuck.oldestRunning, kind: 'confirm' as const },
+    };
+    expect(stallTitle(onSecondRuns)).toBe('Daily scan late: 2026-12-10 waiting on 1 second run');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('1 second run of a drop (same-day confirmation) still queued or running');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('Running longest: https://www.guvi.in/ (mobile, second run)');
+    // Daily items still waiting too: the count of items stays the title.
+    expect(stallTitle({ ...onSecondRuns, run: { ...onSecondRuns.run, done: 40, waiting: 8 } })).toBe('Daily scan late: 2026-12-10 stuck at 42 of 50 items');
     const none = { ...stuck, run: null, oldestRunning: null };
     expect(stallTitle(none)).toBe('Daily scan late: 2026-12-10 did not start');
     expect(stallBody(none, 'https://ui.test')).toContain('No scan was started that day');

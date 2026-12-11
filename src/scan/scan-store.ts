@@ -377,17 +377,33 @@ export class ScanStore {
     return find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { state: 'open' }, { sort: { scanId: 1 } });
   }
 
-  /** How far a scan has got: its daily items by state, and the one that has been running longest. */
-  async progress(scanId: string): Promise<{ done: number; failed: number; waiting: number; oldestRunning: Pick<ScanItem, 'url' | 'strategy' | 'startedAt' | 'leaseUntil'> | null }> {
-    const of = (status: ItemStatus | ItemStatus[]) =>
-      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: Array.isArray(status) ? { $in: status } : status } as Filter<ScanItem>);
-    const [done, failed, waiting, running] = await Promise.all([
-      of('done'),
-      of('failed'),
-      of(['queued', 'running']),
-      find<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, status: 'running' }, { sort: { startedAt: 1 }, limit: 1, projection: { url: 1, strategy: 1, startedAt: 1, leaseUntil: 1 } }),
+  /**
+   * How far a scan has got: its daily items by state, the second runs (confirm items) still queued or
+   * running, which also keep a scan from finishing, and the item of either kind running longest. An item
+   * with no start time cannot be the longest running: it is left out.
+   */
+  async progress(scanId: string): Promise<{
+    done: number;
+    failed: number;
+    waiting: number;
+    secondRuns: number;
+    oldestRunning: Pick<ScanItem, 'url' | 'strategy' | 'kind' | 'startedAt' | 'leaseUntil'> | null;
+  }> {
+    const of = (kind: ScanItem['kind'], status: ItemStatus | ItemStatus[]) =>
+      count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind, status: Array.isArray(status) ? { $in: status } : status } as Filter<ScanItem>);
+    const [done, failed, waiting, secondRuns, running] = await Promise.all([
+      of('scan', 'done'),
+      of('scan', 'failed'),
+      of('scan', ['queued', 'running']),
+      of('confirm', ['queued', 'running']),
+      find<ScanItem>(
+        this.db,
+        SCAN_COLLECTIONS.items,
+        { scanId, status: 'running', startedAt: { $ne: null } } as Filter<ScanItem>,
+        { sort: { startedAt: 1 }, limit: 1, projection: { url: 1, strategy: 1, kind: 1, startedAt: 1, leaseUntil: 1 } },
+      ),
     ]);
-    return { done, failed, waiting, oldestRunning: running[0] ?? null };
+    return { done, failed, waiting, secondRuns, oldestRunning: running[0] ?? null };
   }
 
   /**
