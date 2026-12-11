@@ -5,15 +5,16 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
 import { saveReport } from '../src/storage.js';
 import { buildServer } from '../src/server.js';
-import { FileStore, idPrefix, matchesList, SearchTooSlowError } from '../src/report-store.js';
+import { FileStore, idPrefix, matchesList, namesReportId, SearchTooSlowError } from '../src/report-store.js';
 import { listFilter, missingIndexes, REQUIRED_INDEXES } from '../src/db/mongo-store.js';
 import { reportsPath } from '../web/src/run.js';
+import { main } from '../src/cli.js';
 import { makeReport } from './helpers.js';
 
 // Seven reports, one a minute, on two pages of one site and one of another.
@@ -210,6 +211,37 @@ describe('daily scan reports in the report list (item 5)', () => {
     expect(swept.reanalyzed.map((row: { reportId: string }) => row.reportId).sort()).toEqual([MANUAL, SCAN]);
     expect(ids((await server.inject({ method: 'GET', url: '/reports' })).json())).toEqual([MANUAL]);
     expect(await new FileStore(scanDir).loadReport(SCAN)).toMatchObject({ source: 'scan' });
+  });
+
+  it('keeps a scan report one when the CLI rebuilds it (code review #8)', async () => {
+    const before = process.env.PSI_DATA_DIR;
+    process.env.PSI_DATA_DIR = scanDir;
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      expect(await main(['--reanalyze'])).toBe(0);
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      if (before === undefined) delete process.env.PSI_DATA_DIR;
+      else process.env.PSI_DATA_DIR = before;
+    }
+    expect(await new FileStore(scanDir).loadReport(SCAN)).toMatchObject({ source: 'scan' });
+    expect(ids((await server.inject({ method: 'GET', url: '/reports' })).json())).toEqual([MANUAL]);
+  });
+
+  it('counts only a search past the date as naming a report id, so a date search keeps scan reports hidden (code review #7)', async () => {
+    expect(namesReportId('2026-12-10')).toBe(false);
+    expect(namesReportId('2026-12-10t')).toBe(false);
+    expect(namesReportId('2026-12-10t1')).toBe(true);
+    expect(namesReportId(SCAN)).toBe(true);
+    expect(namesReportId('mobile')).toBe(false);
+    expect(namesReportId(undefined)).toBe(false);
+    // A day's date finds that day's hand-measured report only; its time finds the scan report too.
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=2026-12-10' })).json())).toEqual([MANUAL]);
+    expect(ids((await server.inject({ method: 'GET', url: `/reports?q=${SCAN}` })).json())).toEqual([SCAN]);
+    expect(listFilter({ q: '2026-12-10' })).toMatchObject({ 'summary.source': { $ne: 'scan' } });
+    expect(listFilter({ q: '2026-12-10t10' })).not.toHaveProperty(['summary.source']);
   });
 });
 

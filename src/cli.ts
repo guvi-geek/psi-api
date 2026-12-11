@@ -1433,12 +1433,14 @@ async function runReanalyze(options: CliOptions): Promise<number> {
         continue;
       }
 
-      const after = reanalyze(runs, {
+      const rebuilt = reanalyze(runs, {
         reportId,
         stat: before.stat,
         runsRequested: before.runsRequested,
         targets,
       });
+      // A daily scan report stays one, as the server's /reanalyze keeps it: the runs do not carry the tag.
+      const after = before.source ? { ...rebuilt, source: before.source } : rebuilt;
       const delta = diffReanalyzed(before, after);
 
       // Persist the upgraded report. The stored runs are deliberately left

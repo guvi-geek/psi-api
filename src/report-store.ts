@@ -64,6 +64,17 @@ export function idPrefix(q: string): string | null {
   return chars.join('');
 }
 
+/**
+ * Whether a search names a report by its id, so it finds a daily scan report even with scan reports
+ * hidden: an id pasted from an issue. It must go past the date into the time ("2026-12-10T10…"). A bare
+ * date ("2026-12-10") is how people look up a day's own measurements, and would otherwise bring in
+ * that day's ~50 scan reports.
+ */
+export function namesReportId(q: string | undefined): boolean {
+  const prefix = q ? idPrefix(q.trim()) : null;
+  return prefix !== null && prefix.length > 'YYYY-MM-DDT'.length;
+}
+
 /** A list search that ran past its time limit. The server answers it with a 400. */
 export class SearchTooSlowError extends Error {
   constructor(seconds: number) {
@@ -87,9 +98,9 @@ export interface ListOptions {
 /** The list filter both stores apply, so a page reads the same from files and MongoDB. */
 export function matchesList(summary: Pick<ReportSummary, 'reportId' | 'url' | 'source'>, options: ListOptions): boolean {
   if (options.before !== undefined && !(summary.reportId < options.before)) return false;
-  // Daily scan reports only when asked for, as MongoStore filters them; a search shaped like a report id
-  // finds its report either way (an id pasted from an issue is often a scan report's).
-  if (!options.scans && summary.source === 'scan' && !(options.q && idPrefix(options.q) !== null)) return false;
+  // Daily scan reports only when asked for, as MongoStore filters them; a search that names a report id
+  // finds its report either way (an id pasted from an issue is often a scan report's). A bare date does not.
+  if (!options.scans && summary.source === 'scan' && !namesReportId(options.q)) return false;
   if (options.q) {
     // The start of the report id for a search shaped like one (#18), as MongoStore matches it.
     const prefix = idPrefix(options.q);
