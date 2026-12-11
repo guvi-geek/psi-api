@@ -4,10 +4,22 @@
  * and the issue flow is off: drops still show in the UI.
  */
 
+/** Where the website's changes are, for the "what changed" link in a drop issue. */
+export interface ChangesRepo {
+  /** `owner/name`. */
+  repo: string;
+  branch: string;
+}
+
 export interface IssueClient {
   /** The repository issues go to, `owner/name`. */
   readonly repo: string;
-  open(title: string, body: string, labels: string[]): Promise<{ number: number; url: string }>;
+  /** The GitHub login every new drop issue is assigned to; null or missing: none. */
+  readonly assignee?: string | null;
+  /** The repository and branch the drop issue's commit link points at; missing: DEFAULT_CHANGES. */
+  readonly changes?: ChangesRepo;
+  /** `assigned` is false when an assignee was asked for and GitHub refused it: the issue opened without one. */
+  open(title: string, body: string, labels: string[], assignees?: string[]): Promise<{ number: number; url: string; assigned?: boolean }>;
   comment(number: number, body: string): Promise<void>;
   close(number: number): Promise<void>;
   /** The issue's state on GitHub, to notice one closed by hand. Optional: test clients may leave it out. */
@@ -16,21 +28,64 @@ export interface IssueClient {
 
 export const DEFAULT_ISSUES_REPO = 'guvi-geek/psi-api';
 export const DROP_LABEL = 'perf-drop';
+/** The website (qwik-guvi) and the branch it deploys from. */
+export const DEFAULT_CHANGES: ChangesRepo = { repo: 'guvi-geek/qwik-guvi', branch: 'main' };
 
-/** The client from GITHUB_ISSUES_TOKEN and GITHUB_ISSUES_REPO, or null when the token is not set. */
-export function issueClientFromEnv(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): IssueClient | null {
+const REPO = /^[\w.-]+\/[\w.-]+$/;
+/** A GitHub login: letters, digits and single hyphens, at most 39 characters. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+/** A branch name as it can stand in a URL path: no spaces, no `..`, no leading or trailing slash. */
+const BRANCH = /^(?!\/)(?!.*\.\.)(?!.*\/$)[\w./-]+$/;
+
+/**
+ * The client from the host's settings, or null when GITHUB_ISSUES_TOKEN is not set. All but the token
+ * are optional, and an empty one keeps what the scan did before it existed:
+ * - GITHUB_ISSUES_REPO: where issues open (default guvi-geek/psi-api).
+ * - GITHUB_ISSUES_ASSIGNEE: the owner's GitHub login, assigned to every new drop issue (default: none).
+ * - GITHUB_CHANGES_REPO and GITHUB_CHANGES_BRANCH: the website's repository and branch, for the
+ *   commit link in a drop issue (default guvi-geek/qwik-guvi, main).
+ *
+ * A malformed GITHUB_ISSUES_REPO throws: the server then turns the issue flow off and says why, since
+ * there is nowhere to open issues. A malformed value in one of the three optional settings only costs
+ * that extra: `warn` says so, and its default is used (no owner, guvi-geek/qwik-guvi, main), so drop
+ * issues still open and close. A typo in an extra must never stop the issues themselves.
+ */
+export function issueClientFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  warn: (message: string) => void = () => undefined,
+): IssueClient | null {
   const token = env.GITHUB_ISSUES_TOKEN?.trim();
   if (!token) return null;
-  return new GitHubIssues(token, env.GITHUB_ISSUES_REPO?.trim() || DEFAULT_ISSUES_REPO, fetchImpl);
+  // "@name" is how people write a login: take it as the login.
+  let assignee = env.GITHUB_ISSUES_ASSIGNEE?.trim().replace(/^@/, '') || null;
+  if (assignee !== null && !LOGIN.test(assignee)) {
+    warn(`GITHUB_ISSUES_ASSIGNEE must be a GitHub login, not "${assignee}": drop issues open without an owner`);
+    assignee = null;
+  }
+  const changes: ChangesRepo = { ...DEFAULT_CHANGES };
+  const repo = env.GITHUB_CHANGES_REPO?.trim();
+  if (repo && REPO.test(repo)) changes.repo = repo;
+  else if (repo) warn(`GITHUB_CHANGES_REPO must be owner/name, not "${repo}": the commit link uses ${DEFAULT_CHANGES.repo}`);
+  const branch = env.GITHUB_CHANGES_BRANCH?.trim();
+  if (branch && BRANCH.test(branch)) changes.branch = branch;
+  else if (branch) warn(`GITHUB_CHANGES_BRANCH must be a branch name, not "${branch}": the commit link uses ${DEFAULT_CHANGES.branch}`);
+  return new GitHubIssues(token, env.GITHUB_ISSUES_REPO?.trim() || DEFAULT_ISSUES_REPO, fetchImpl, { assignee, changes });
 }
 
 export class GitHubIssues implements IssueClient {
+  readonly assignee: string | null;
+  readonly changes: ChangesRepo;
+
   constructor(
     private readonly token: string,
     readonly repo: string,
     private readonly fetchImpl: typeof fetch = fetch,
+    options: { assignee?: string | null; changes?: ChangesRepo } = {},
   ) {
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error(`GITHUB_ISSUES_REPO must be owner/name, not "${repo}"`);
+    if (!REPO.test(repo)) throw new Error(`GITHUB_ISSUES_REPO must be owner/name, not "${repo}"`);
+    this.assignee = options.assignee ?? null;
+    this.changes = options.changes ?? DEFAULT_CHANGES;
   }
 
   private async call<T>(method: string, path: string, body: unknown): Promise<T> {
@@ -46,25 +101,60 @@ export class GitHubIssues implements IssueClient {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
-      // GitHub's message only: never the request, which carries the token.
-      const detail = ((await response.json().catch(() => null)) as { message?: string } | null)?.message ?? response.statusText;
-      throw new GitHubError(response.status, `GitHub ${method} ${path}: ${response.status} ${detail}`);
+      // GitHub's message and error fields only: never the request, which carries the token.
+      const reply = (await response.json().catch(() => null)) as { message?: string; errors?: GitHubFieldError[] } | null;
+      const detail = reply?.message ?? response.statusText;
+      throw new GitHubError(response.status, `GitHub ${method} ${path}: ${response.status} ${detail}`, Array.isArray(reply?.errors) ? reply.errors : []);
     }
     return (await response.json()) as T;
   }
 
-  async open(title: string, body: string, labels: string[]) {
-    const create = (withLabels: string[]) =>
-      this.call<{ number: number; html_url: string }>('POST', '/issues', { title, body, ...(withLabels.length ? { labels: withLabels } : {}) });
-    let issue: { number: number; html_url: string };
-    try {
-      issue = await create(labels);
-    } catch (error) {
-      // A label the token may not create: open the issue without it rather than lose the drop.
-      if (!(error instanceof GitHubError) || error.status !== 422 || labels.length === 0) throw error;
-      issue = await create([]);
+  /**
+   * Opens an issue. GitHub refuses the whole issue (422) over a login it cannot assign or a label it
+   * cannot use, and its reply names which (checked against GitHub on a test repository: a login with
+   * no access gives `field: "assignees"`, a bad label `resource: "Label"`). Only what it names is
+   * dropped and the issue opened again, so a refused label does not cost a valid assignee. A reply
+   * that names neither drops the assignee, then the label. At most 3 tries; the drop is never lost
+   * to a refused extra.
+   *
+   * `assigned` comes from the assignees GitHub's reply lists, not from what was asked: GitHub also
+   * drops an assignee without an error when the token cannot assign in the repository.
+   */
+  async open(title: string, body: string, labels: string[], assignees: string[] = []) {
+    type Created = { number: number; html_url: string; assignees?: Array<{ login: string }> };
+    const create = (withLabels: string[], withAssignees: string[]) =>
+      this.call<Created>('POST', '/issues', {
+        title,
+        body,
+        ...(withLabels.length ? { labels: withLabels } : {}),
+        ...(withAssignees.length ? { assignees: withAssignees } : {}),
+      });
+    let withLabels = labels;
+    let withAssignees = assignees;
+    let issue: Created;
+    for (let tries = 1; ; tries++) {
+      try {
+        issue = await create(withLabels, withAssignees);
+        break;
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error.status !== 422 || tries >= 3 || (withLabels.length === 0 && withAssignees.length === 0)) throw error;
+        const named = refusedFields(error);
+        let dropAssignees = named.assignees && withAssignees.length > 0;
+        let dropLabels = named.labels && withLabels.length > 0;
+        if (!dropAssignees && !dropLabels) {
+          // GitHub named nothing this can drop: the assignee first, then the label.
+          if (withAssignees.length > 0) dropAssignees = true;
+          else dropLabels = true;
+        }
+        if (dropAssignees) withAssignees = [];
+        if (dropLabels) withLabels = [];
+      }
     }
-    return { number: issue.number, url: issue.html_url };
+    if (assignees.length === 0) return { number: issue.number, url: issue.html_url };
+    // GitHub's reply lists the assignees it kept; a reply without the list (never GitHub's) falls back to what was sent.
+    const kept = issue.assignees?.map((user) => user.login.toLowerCase());
+    const assigned = kept ? assignees.every((login) => kept.includes(login.toLowerCase())) : withAssignees.length === assignees.length;
+    return { number: issue.number, url: issue.html_url, assigned };
   }
 
   async comment(number: number, body: string) {
@@ -80,10 +170,28 @@ export class GitHubIssues implements IssueClient {
   }
 }
 
+/** Which of an issue's extras a 422 reply names: the assignees, or a label. */
+function refusedFields(error: GitHubError): { assignees: boolean; labels: boolean } {
+  return {
+    assignees: error.errors.some((entry) => entry.field === 'assignees' || entry.field === 'assignee'),
+    labels: error.errors.some((entry) => entry.resource === 'Label' || entry.field === 'labels'),
+  };
+}
+
+/** One entry of a 422 reply's `errors`, naming what GitHub refused. */
+export interface GitHubFieldError {
+  resource?: string;
+  field?: string;
+  code?: string;
+  message?: string;
+}
+
 export class GitHubError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The 422 reply's `errors`: which field GitHub refused. Empty for other errors. */
+    readonly errors: GitHubFieldError[] = [],
   ) {
     super(message);
     this.name = 'GitHubError';

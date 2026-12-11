@@ -206,6 +206,25 @@ export function scoreComparable(baseline: Pick<Baseline, 'lighthouseVersion' | '
   return pauseReason(baseline, today) === null;
 }
 
+/** Finished scan days the "what changed" window looks back over for a day judged good. */
+export const LAST_GOOD_LOOKBACK_DAYS = 30;
+
+/**
+ * Whether a finished scan day was judged good: it had a baseline, the 10 point rule compared its
+ * score with it, and it was not a drop (or a drop its same-day second run did not confirm). A day
+ * with no baseline yet, or with the 10 point rule paused (a Lighthouse update), was not judged by
+ * score: it may have been 20 points down and still saved as "no drop", so it is not a good day.
+ */
+export function judgedGood(day: {
+  baseline: Pick<Baseline, 'lighthouseVersion' | 'scoreRule'> | null;
+  lighthouseVersion?: string | null;
+  drop: boolean;
+  confirmed?: boolean;
+}): boolean {
+  if (!day.baseline || !scoreComparable(day.baseline, day)) return false;
+  return !day.drop || day.confirmed === false;
+}
+
 /** What opened a perf issue: the verdict turning from PASS to FAIL, or the score falling DROP_POINTS. */
 export type DropKind = 'verdict' | 'score';
 
@@ -323,6 +342,51 @@ export function reportLink(publicUrl: string, reportId: string): string {
   return `${publicUrl.replace(/\/+$/, '')}/#/report/${encodeURIComponent(reportId)}`;
 }
 
+/** The days between which the website changes that may explain a drop went live. */
+export interface ChangesWindow {
+  /** The website's repository (`owner/name`) and the branch it deploys from. */
+  repo: string;
+  branch: string;
+  /** The first day of the window: the page's last good scan day, or its oldest baseline day when no good day is kept. */
+  since: string;
+  /** Whether `since` is the last good day (true), or the oldest baseline day for want of one (false). */
+  sinceIsLastGood: boolean;
+  /** The drop day. */
+  until: string;
+}
+
+/**
+ * The link to the website's commits on its branch in the window. Whole days: GitHub reads the
+ * dates as UTC midnight, which is 05:30 India time, before the 07:00 scan. So `since` starts
+ * just before the last good day's scan, and `until` is the day after the drop day, to take in
+ * the drop day's own morning. The window may hold a few extra commits.
+ *
+ * GitHub filters by each commit's own date, not by when it reached the branch or went live. A
+ * commit dated before the window but merged into the branch inside it (merged as is, without a
+ * merge commit) is not listed; a merge commit made in the window is. The issue says so.
+ */
+export function changesLink(window: Pick<ChangesWindow, 'repo' | 'branch' | 'since' | 'until'>): string {
+  const branch = window.branch.split('/').map(encodeURIComponent).join('/');
+  return `https://github.com/${window.repo}/commits/${branch}/?since=${window.since}&until=${nextDay(window.until)}`;
+}
+
+/**
+ * The issue's "what changed" lines. Only dates and a link: the issues repository can be public and
+ * the website's private, so no commit or PR title and no author name is copied into the issue.
+ */
+export function changesSection(window: ChangesWindow): string {
+  const from = window.sinceIsLastGood
+    ? `${window.since}, the last good day`
+    : `${window.since}, the oldest baseline day (no earlier day in the last ${LAST_GOOD_LOOKBACK_DAYS} was judged good)`;
+  return [
+    `**What changed:** website commits dated between ${from}, and ${window.until}, the drop day:`,
+    `${changesLink(window)} (needs access to ${window.repo})`,
+    '',
+    'The list goes by commit date: a commit dated earlier but merged in this window without a merge commit is not in it.',
+    'A drop can also have no code cause: page-builder content, a Tag Manager script, server or CDN response time, or PSI noise.',
+  ].join('\n');
+}
+
 export function issueBody(options: {
   url: string;
   strategy: Strategy;
@@ -332,6 +396,8 @@ export function issueBody(options: {
   todayReportId: string;
   confirmReportId: string;
   publicUrl: string;
+  /** The "what changed" window; left out, the issue has no such section. */
+  changes?: ChangesWindow;
 }): string {
   const { url, strategy, scanId, baseline, today, publicUrl } = options;
   const links = [
@@ -350,6 +416,7 @@ export function issueBody(options: {
     '',
     ...links,
     '',
+    ...(options.changes ? [changesSection(options.changes), ''] : []),
     `This issue closes by itself after ${RECOVERY_DAYS} days in a row back at the baseline. A later failing day adds no comment.`,
   ].join('\n');
 }
