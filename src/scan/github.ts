@@ -89,43 +89,60 @@ export class GitHubIssues implements IssueClient {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
-      // GitHub's message only: never the request, which carries the token.
-      const detail = ((await response.json().catch(() => null)) as { message?: string } | null)?.message ?? response.statusText;
-      throw new GitHubError(response.status, `GitHub ${method} ${path}: ${response.status} ${detail}`);
+      // GitHub's message and error fields only: never the request, which carries the token.
+      const reply = (await response.json().catch(() => null)) as { message?: string; errors?: GitHubFieldError[] } | null;
+      const detail = reply?.message ?? response.statusText;
+      throw new GitHubError(response.status, `GitHub ${method} ${path}: ${response.status} ${detail}`, Array.isArray(reply?.errors) ? reply.errors : []);
     }
     return (await response.json()) as T;
   }
 
+  /**
+   * Opens an issue. GitHub refuses the whole issue (422) over a login it cannot assign or a label it
+   * cannot use, and its reply names which (checked against GitHub on a test repository: a login with
+   * no access gives `field: "assignees"`, a bad label `resource: "Label"`). Only what it names is
+   * dropped and the issue opened again, so a refused label does not cost a valid assignee. A reply
+   * that names neither drops the assignee, then the label. At most 3 tries; the drop is never lost
+   * to a refused extra.
+   *
+   * `assigned` comes from the assignees GitHub's reply lists, not from what was asked: GitHub also
+   * drops an assignee without an error when the token cannot assign in the repository.
+   */
   async open(title: string, body: string, labels: string[], assignees: string[] = []) {
+    type Created = { number: number; html_url: string; assignees?: Array<{ login: string }> };
     const create = (withLabels: string[], withAssignees: string[]) =>
-      this.call<{ number: number; html_url: string }>('POST', '/issues', {
+      this.call<Created>('POST', '/issues', {
         title,
         body,
         ...(withLabels.length ? { labels: withLabels } : {}),
         ...(withAssignees.length ? { assignees: withAssignees } : {}),
       });
-    const refused = (error: unknown) => error instanceof GitHubError && error.status === 422;
-    let issue: { number: number; html_url: string };
-    let assigned = assignees.length > 0;
-    try {
-      issue = await create(labels, assignees);
-    } catch (error) {
-      // GitHub refuses the whole issue (422) over a login it cannot assign or a label the token may not create.
-      // Drop them one at a time, the assignee first, rather than lose the drop.
-      if (!refused(error) || (labels.length === 0 && assignees.length === 0)) throw error;
-      if (assignees.length > 0) {
-        assigned = false;
-        try {
-          issue = await create(labels, []);
-        } catch (second) {
-          if (!refused(second) || labels.length === 0) throw second;
-          issue = await create([], []);
+    let withLabels = labels;
+    let withAssignees = assignees;
+    let issue: Created;
+    for (let tries = 1; ; tries++) {
+      try {
+        issue = await create(withLabels, withAssignees);
+        break;
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error.status !== 422 || tries >= 3 || (withLabels.length === 0 && withAssignees.length === 0)) throw error;
+        const named = refusedFields(error);
+        let dropAssignees = named.assignees && withAssignees.length > 0;
+        let dropLabels = named.labels && withLabels.length > 0;
+        if (!dropAssignees && !dropLabels) {
+          // GitHub named nothing this can drop: the assignee first, then the label.
+          if (withAssignees.length > 0) dropAssignees = true;
+          else dropLabels = true;
         }
-      } else {
-        issue = await create([], []);
+        if (dropAssignees) withAssignees = [];
+        if (dropLabels) withLabels = [];
       }
     }
-    return { number: issue.number, url: issue.html_url, ...(assignees.length ? { assigned } : {}) };
+    if (assignees.length === 0) return { number: issue.number, url: issue.html_url };
+    // GitHub's reply lists the assignees it kept; a reply without the list (never GitHub's) falls back to what was sent.
+    const kept = issue.assignees?.map((user) => user.login.toLowerCase());
+    const assigned = kept ? assignees.every((login) => kept.includes(login.toLowerCase())) : withAssignees.length === assignees.length;
+    return { number: issue.number, url: issue.html_url, assigned };
   }
 
   async comment(number: number, body: string) {
@@ -141,10 +158,28 @@ export class GitHubIssues implements IssueClient {
   }
 }
 
+/** Which of an issue's extras a 422 reply names: the assignees, or a label. */
+function refusedFields(error: GitHubError): { assignees: boolean; labels: boolean } {
+  return {
+    assignees: error.errors.some((entry) => entry.field === 'assignees' || entry.field === 'assignee'),
+    labels: error.errors.some((entry) => entry.resource === 'Label' || entry.field === 'labels'),
+  };
+}
+
+/** One entry of a 422 reply's `errors`, naming what GitHub refused. */
+export interface GitHubFieldError {
+  resource?: string;
+  field?: string;
+  code?: string;
+  message?: string;
+}
+
 export class GitHubError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The 422 reply's `errors`: which field GitHub refused. Empty for other errors. */
+    readonly errors: GitHubFieldError[] = [],
   ) {
     super(message);
     this.name = 'GitHubError';

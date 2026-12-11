@@ -689,6 +689,53 @@ describe('the issue owner and the changes window (item 1)', () => {
     expect(judgedGood({ baseline: { lighthouseVersion: undefined, scoreRule: undefined }, drop: false })).toBe(true);
   });
 
+  /** A fake GitHub that answers as the real one did on a test repository (see the PR for the recorded replies). */
+  function realisticGitHub(behaviour: { refuseLogin?: string; refuseLabel?: string; dropAssigneesSilently?: boolean }) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { labels?: string[]; assignees?: string[] };
+      bodies.push(body);
+      const errors = [
+        ...(body.assignees?.includes(behaviour.refuseLogin ?? '\0')
+          ? [{ message: `assignees ${behaviour.refuseLogin} cannot be assigned to this issue`, resource: 'Issue', field: 'assignees', code: 'invalid' }]
+          : []),
+        ...(body.labels?.includes(behaviour.refuseLabel ?? '\0') ? [{ value: behaviour.refuseLabel, resource: 'Label', field: 'name', code: 'invalid' }] : []),
+      ];
+      if (errors.length) return new Response(JSON.stringify({ message: 'Validation Failed', errors }), { status: 422 });
+      const assignees = behaviour.dropAssigneesSilently ? [] : (body.assignees ?? []).map((login) => ({ login }));
+      return new Response(JSON.stringify({ number: 7, html_url: 'https://github.com/a/b/issues/7', assignees, labels: (body.labels ?? []).map((name) => ({ name })) }), { status: 201 });
+    }) as unknown as typeof fetch;
+    return { client: new GitHubIssues('t', 'a/b', fetchImpl), bodies };
+  }
+
+  it('drops only what GitHub names: a refused label keeps a valid owner (self-review #3, checked against GitHub)', async () => {
+    const { client, bodies } = realisticGitHub({ refuseLabel: 'perf-drop' });
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toEqual({ number: 7, url: 'https://github.com/a/b/issues/7', assigned: true });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [undefined, ['owner']],
+    ]);
+    // A login GitHub names: dropped, the label kept, and reported unassigned.
+    const refusedLogin = realisticGitHub({ refuseLogin: 'nobody' });
+    expect(await refusedLogin.client.open('t', 'b', ['perf-drop'], ['nobody'])).toMatchObject({ assigned: false });
+    expect(refusedLogin.bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['nobody']],
+      [['perf-drop'], undefined],
+    ]);
+    // Both named at once: both dropped in one retry.
+    const both = realisticGitHub({ refuseLogin: 'nobody', refuseLabel: 'perf-drop' });
+    expect(await both.client.open('t', 'b', ['perf-drop'], ['nobody'])).toMatchObject({ assigned: false });
+    expect(both.bodies).toHaveLength(2);
+  });
+
+  it('reports an owner GitHub dropped without an error as not assigned (self-review #2)', async () => {
+    // GitHub opens the issue (201) but keeps no assignee when the token may not assign in the repository.
+    const { client } = realisticGitHub({ dropAssigneesSilently: true });
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    // Logins compare without case, as GitHub's do.
+    expect(await realisticGitHub({}).client.open('t', 'b', [], ['Owner'])).toMatchObject({ assigned: true });
+  });
+
   it('links the website commits of the window in whole days, taking in the drop day', () => {
     // GitHub reads the dates as UTC midnight (05:30 in India): `until` is the day after the drop day.
     expect(changesLink({ repo: 'guvi-geek/qwik-guvi', branch: 'main', since: '2026-12-08', until: '2026-12-10' })).toBe(

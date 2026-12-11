@@ -591,7 +591,9 @@ export class DailyScan {
       return;
     }
     if (opened.assigned === false) {
-      log.warn(`daily scan ${item.scanId}: GitHub refused to assign issue #${opened.number} to ${issues.assignee} (check GITHUB_ISSUES_ASSIGNEE and that login's access to ${issues.repo}); it opened unassigned`);
+      log.warn(
+        `daily scan ${item.scanId}: issue #${opened.number} opened without its owner ${issues.assignee}: GitHub refused the login or dropped it (check GITHUB_ISSUES_ASSIGNEE, that login's access to ${issues.repo}, and that GITHUB_ISSUES_TOKEN may assign issues there)`,
+      );
     }
     const record = () =>
       store.addIssue({
