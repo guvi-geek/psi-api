@@ -70,9 +70,35 @@ export function Settings({
 
   const items = activePages === undefined ? null : activePages * draft.strategies.length;
 
+  // The head's status: what Save would do, or when the settings last changed. The full time is on hover.
+  const changed = settings.updatedBy ? `Changed ${shortWhen(settings.updatedAt)} by ${settings.updatedBy}` : 'Defaults, never changed';
+  const status = saving ? '' : dirty ? 'Unsaved changes' : justSaved ? 'Saved' : changed;
+  const statusTitle = settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}` : undefined;
+
   return (
     <form className="panel scan-settings" onSubmit={(event) => void save(event)}>
-      <h2 className="panel-title">Settings</h2>
+      <div className="scan-settings-head">
+        <h2 className="panel-title">Settings</h2>
+        <span className={`scan-settings-status${dirty && !saving ? ' is-dirty' : ''}`} role="status" title={statusTitle}>
+          {status}
+        </span>
+        {dirty && !saving && (
+          <button
+            className="button button-quiet button-compact"
+            type="button"
+            onClick={() => {
+              setDraft(saved);
+              setJustSaved(false);
+            }}
+          >
+            Discard
+          </button>
+        )}
+        <button className="button button-primary button-compact" type="submit" disabled={!dirty || !validTime || saving} aria-busy={saving}>
+          {saving && <span className="spinner spinner-small" aria-hidden="true" />}
+          {saving ? 'Saving' : 'Save'}
+        </button>
+      </div>
 
       <div className="scan-setting">
         <span className="scan-setting-name" id="scan-enabled-label">
@@ -139,63 +165,86 @@ export function Settings({
         </div>
       </div>
 
-      <div className="scan-settings-foot">
-        <button className="button button-primary" type="submit" disabled={!dirty || !validTime || saving} aria-busy={saving}>
-          {saving && <span className="spinner spinner-small" aria-hidden="true" />}
-          {saving ? 'Saving' : 'Save'}
-        </button>
-        {dirty && !saving && (
-          <button
-            className="button button-quiet"
-            type="button"
-            onClick={() => {
-              setDraft(saved);
-              setJustSaved(false);
-            }}
-          >
-            Discard
-          </button>
-        )}
-        <span className="scan-setting-inline" role="status">
-          {saving ? '' : dirty ? 'Unsaved changes' : justSaved ? 'Saved' : ''}
-        </span>
+      <div className="scan-setting">
+        <span className="scan-setting-name">Issues</span>
+        <div className="scan-setting-controls">
+          {data.issues.on ? (
+            <>
+              <span className="badge badge-good">On</span>
+              <a
+                className="scan-setting-inline"
+                href={`https://github.com/${data.issues.repo}/issues`}
+                target="_blank"
+                rel="noreferrer"
+                title="A confirmed drop opens an issue here, and it closes by itself after 2 good days."
+              >
+                {data.issues.repo}
+              </a>
+            </>
+          ) : (
+            <span className="text-warn scan-setting-inline">Off: {data.issues.offReason ?? 'GITHUB_ISSUES_TOKEN is not set'}</span>
+          )}
+        </div>
       </div>
-      <p className="note scan-settings-meta">
-        {settings.updatedBy ? `Changed by ${settings.updatedBy}, ${when(settings.updatedAt)}.` : 'Defaults, never changed.'}{' '}
-        {data.issues.on ? `Drops open issues in ${data.issues.repo}.` : `Issue flow off: ${data.issues.offReason ?? 'GITHUB_ISSUES_TOKEN is not set'}.`}
-      </p>
+
       <TagOldReports onTag={onTagReports} />
     </form>
   );
 }
 
+/** "11 Dec, 09:41": short enough for the panel's head; the full time is in its title. */
+function shortWhen(iso: string | null | undefined): string {
+  if (!iso) return '';
+  return new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
 /**
  * Scan reports are kept out of the report list from the day they are saved. Reports the scan saved
  * before that are tagged here, once: it only marks them (nothing is deleted) and is safe to run again.
+ * A settings row like the others; the full result is on hover, a short one shown.
  */
 function TagOldReports({ onTag }: { onTag: () => Promise<{ found: number; tagged: number }> }) {
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<{ short: string; full: string } | null>(null);
   async function tag() {
     setBusy(true);
     setResult(null);
     try {
       const { found, tagged } = await onTag();
-      setResult(tagged === 0 ? `All ${found} scan reports were already out of the report list.` : `Took ${tagged} old scan report${tagged === 1 ? '' : 's'} out of the report list.`);
+      setResult(
+        tagged === 0
+          ? { short: 'Nothing to tag', full: `All ${found} scan reports were already out of the report list.` }
+          : { short: `Tagged ${tagged}`, full: `Took ${tagged} old scan report${tagged === 1 ? '' : 's'} out of the report list.` },
+      );
     } catch (error) {
-      setResult(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setResult({ short: 'Could not tag', full: message });
     } finally {
       setBusy(false);
     }
   }
   return (
-    <p className="note scan-settings-meta">
-      Scan reports stay out of the report list (Show scan reports brings them back).{' '}
-      <button className="button button-quiet" type="button" onClick={tag} disabled={busy} aria-busy={busy}>
-        {busy && <span className="spinner spinner-small" aria-hidden="true" />}
-        Tag old scan reports
-      </button>{' '}
-      <span role="status">{result}</span>
-    </p>
+    <div className="scan-setting">
+      <span className="scan-setting-name">Scan reports</span>
+      <div className="scan-setting-controls">
+        <span className="scan-setting-inline" title="Kept out of the report list from the day they are saved. Show scan reports in the sidebar brings them back.">
+          Hidden from the report list
+        </span>
+        <button
+          className="button button-quiet button-compact"
+          type="button"
+          onClick={tag}
+          disabled={busy}
+          aria-busy={busy}
+          title="Also hide the scan reports saved before this. It only tags them, deletes nothing, and is safe to run again."
+        >
+          {busy && <span className="spinner spinner-small" aria-hidden="true" />}
+          Tag old ones
+        </button>
+        <span className="scan-setting-inline" role="status" title={result?.full}>
+          {result?.short}
+        </span>
+      </div>
+    </div>
   );
 }
