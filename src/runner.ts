@@ -42,6 +42,8 @@ export interface RunnerOptions {
   store?: ReportStore;
   targets?: Targets;
   onRetry?: (info: RetryInfo) => void;
+  /** Called once for each HTTP request sent to PSI, retries included (see runPsiCall's onCall). */
+  onPsiCall?: () => void;
   onRunFinished?: (info: {
     run: number;
     ok: boolean;
@@ -135,6 +137,7 @@ export async function runReport(options: RunnerOptions): Promise<RunnerResult> {
           sleepImpl: options.sleepImpl,
           randomImpl: options.randomImpl,
           onRetry,
+          onCall: options.onPsiCall,
           signal,
         });
         // The report is built from what a performance-only call returns, so it is unchanged.

@@ -36,6 +36,7 @@ import { issueClientFromEnv } from './scan/github.js';
 import { registerScanRoutes } from './scan/routes.js';
 import { stallHoursFrom } from './scan/rules.js';
 import { SCAN_INDEXES, ScanStore } from './scan/scan-store.js';
+import { DEFAULT_PSI_DAILY_QUOTA, PsiCallCounter, psiDailyQuotaFromEnv } from './psi-calls.js';
 
 loadEnv();
 
@@ -184,6 +185,10 @@ export interface ServerOptions {
   /** The daily scan (#20). Without it, the /scan routes answer 503 with `scanOffReason`. */
   scan?: DailyScan | null;
   scanOffReason?: string;
+  /** Counts the server's PSI requests a day (item 7). Without it, /health says null. */
+  psiCalls?: PsiCallCounter | null;
+  /** The daily PSI quota /health names beside the count, with a counter only. Defaults to DEFAULT_PSI_DAILY_QUOTA. */
+  psiDailyQuota?: number;
 }
 
 /** The live UI, for report links in perf issues; PSI_PUBLIC_URL overrides it. */
@@ -255,6 +260,7 @@ async function produceReport(
     store: serverOptions.store,
     fetchImpl: serverOptions.fetchImpl,
     sleepImpl: serverOptions.sleepImpl,
+    onPsiCall: serverOptions.psiCalls ? () => serverOptions.psiCalls!.count() : undefined,
     onRetry: ({ reason, attempt, maxAttempts, delayMs }) => {
       log.warn({ reason, attempt, maxAttempts, delayMs }, 'psi retry');
     },
@@ -469,6 +475,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),
     cacheEntries: reportCache.size,
     activeJobs: [...jobs.values()].filter((job) => job.status === 'running').length,
+    // Today's PSI requests (India day), from every process on this database. Null when it cannot be read in
+    // time: /health still answers. A server that does not count (no counter) gives null for both, so the UI
+    // tells "not counted" (no quota) from "counted, not readable now" (a quota, no count).
+    psiCallsToday: options.psiCalls ? await options.psiCalls.todayOrNull() : null,
+    psiDailyQuota: options.psiCalls ? (options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA) : null,
   }));
 
   const reportHandler = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -706,6 +717,10 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
         issuesError = error instanceof Error ? error.message : String(error);
       }
       const stallHours = stallHoursFrom(process.env.SCAN_ALERT_AFTER_HOURS);
+      // A bad PSI_DAILY_QUOTA uses the default; its warning is logged once the server is up.
+      const quota = psiDailyQuotaFromEnv(process.env);
+      // Called only once the server runs, after `app` exists.
+      const psiCalls = new PsiCallCounter({ warn: (message) => app.log.warn(message) });
       const scan = scanOff
         ? null
         : new DailyScan({
@@ -717,9 +732,11 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
             publicUrl: process.env.PSI_PUBLIC_URL?.trim() || DEFAULT_PUBLIC_URL,
             log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
             stallAfterHours: stallHours.hours,
+            onPsiCall: () => psiCalls.count(),
           });
       if (stallHours.warning) console.warn(`psi-api: ${stallHours.warning}`);
-      const app = buildServer({ store, scan, scanOffReason });
+      const app = buildServer({ store, scan, scanOffReason, psiCalls, psiDailyQuota: quota.value });
+      if (quota.warning) app.log.warn(quota.warning);
 
       if (!process.env.PSI_API_KEY) {
         app.log.warn(

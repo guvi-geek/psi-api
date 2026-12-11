@@ -10,15 +10,45 @@ import { ScanView } from './scan-view';
 import { Sidebar } from './sidebar';
 import { useApi } from './use-api';
 
-function HealthBadge() {
-  const { data, error } = useApi<Health>('/health');
+/** `version` changes when a run finishes, so the PSI call count is read again then. */
+function HealthBadge({ version }: { version: number }) {
+  const { data, error } = useApi<Health>('/health', version);
   if (error) return <span className="badge badge-bad" title={error.message}>Server not responding</span>;
   if (!data) return <span className="badge">Connecting</span>;
-  return data.apiKeyConfigured ? (
-    <span className="badge badge-good">API key set</span>
-  ) : (
-    <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
-      No API key
+  return (
+    <>
+      <PsiCallsToday health={data} />
+      {data.apiKeyConfigured ? (
+        <span className="badge badge-good">API key set</span>
+      ) : (
+        <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
+          No API key
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * Today's PSI requests against the daily quota (item 7). Nothing from a server that does not count them
+ * (no quota in /health); "unavailable" when it counts but could not read the count in time.
+ */
+function PsiCallsToday({ health }: { health: Health }) {
+  const calls = health.psiCallsToday;
+  if (typeof health.psiDailyQuota !== 'number') return null;
+  if (typeof calls !== 'number') {
+    return (
+      <span className="badge badge-warn" title="The server counts its PSI calls, but could not read today's count in time. It is read again when the page loads or a run finishes.">
+        PSI calls today: unavailable
+      </span>
+    );
+  }
+  return (
+    <span
+      className="badge"
+      title="PSI requests this server sent today (India day), retries included, as read when the page loaded or a run last finished. The CLI's calls are not counted."
+    >
+      PSI calls today: {calls.toLocaleString('en-US')} of {health.psiDailyQuota.toLocaleString('en-US')}
     </span>
   );
 }
@@ -107,7 +137,7 @@ function Shell({ route }: { route?: Route }) {
         </a>
         <RunForm />
         <div className="topbar-end">
-          <HealthBadge />
+          <HealthBadge version={reportsVersion} />
         </div>
       </header>
       <Sidebar activeId={route?.name === 'report' ? route.reportId : undefined} version={reportsVersion} scanActive={route?.name === 'scan'} />
