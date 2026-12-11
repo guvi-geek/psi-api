@@ -479,6 +479,95 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
   });
 
+  it('reports no day the scan was off for, and gives a day it was switched on during its full margin (review #1)', async () => {
+    await onlyPage('switched-on');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // The scan is off all of day D. At 08:00 the next morning it is switched on: D's window is still open.
+    const offDay = istDate(clock);
+    clock = new Date(clock.getTime() + 24.5 * HOUR);
+    const today = istDate(clock);
+    await scanOn();
+    expect((await store.settings()).enabledAt).toEqual(clock);
+    await scan.tick(); // starts today's scan at 08:00
+    expect(issues.opened.filter((opened) => opened.title.includes(offDay))).toEqual([]);
+    // Today's scan started at 08:00, not 07:00: at 10:30 it is not late yet (07:00 + 3h would be).
+    clock = new Date(clock.getTime() + 2.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(today))).toEqual([]);
+    // At 11:00 (08:00 + 3h), still stuck: late.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.map((opened) => opened.title)).toContain(`Daily scan late: ${today} stuck at 0 of 1 items`);
+    // Saving again while on keeps the first switch-on time.
+    const first = (await store.settings()).enabledAt;
+    await scanOn();
+    expect((await store.settings()).enabledAt).toEqual(first);
+  });
+
+  it('opens no alert for a run that finished on time and was reopened later by a second run (review #4)', async () => {
+    await onlyPage('reopened');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // Finished at 08:00, well before the 10:00 deadline.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', firstFinishedAt: clock });
+    // At 14:00 a late second run reopens it, as Retry does: running again, past the deadline.
+    clock = new Date(clock.getTime() + 6 * HOUR);
+    const [day] = await store.items(scanId);
+    const { _id, ...copy } = day!;
+    await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', finishedAt: null, reopenedAt: clock });
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+  });
+
+  it('still alerts for a run reopened before its deadline that then hangs (code review #2)', async () => {
+    await onlyPage('reopened-early');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // Finished at 08:00, then reopened at 08:30 (before the 10:00 deadline) by a second run that never runs.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const [day] = await store.items(scanId);
+    const { _id, ...copy } = day!;
+    await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
+    // 10:30: still running past the deadline. Before the fix, finishing on time excused it all day.
+    clock = new Date(clock.getTime() + 2 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+      `Daily scan late: ${scanId} waiting on 1 second run`,
+    ]);
+  });
+
+  it('records when the scan is switched on only on the switch from off to on, also on a first save (code review #5)', async () => {
+    // Its own settings, never saved: the first save switching it on inserts them with enabledAt.
+    const fresh = new ScanStore(`test-${randomBytes(4).toString('hex')}-switch`);
+    const first = clock;
+    await fresh.saveSettings({ enabled: true, timeIst: '07:00' }, 'test', first);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, enabledAt: first });
+    // On already: another save, or sending "on" again, keeps the first time.
+    clock = new Date(clock.getTime() + HOUR);
+    await fresh.saveSettings({ timeIst: '08:00' }, 'test', clock);
+    await fresh.saveSettings({ enabled: true }, 'test', clock);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, timeIst: '08:00', enabledAt: first });
+    // Off, then on again: a new time.
+    await fresh.saveSettings({ enabled: false }, 'test', clock);
+    clock = new Date(clock.getTime() + HOUR);
+    await fresh.saveSettings({ enabled: true }, 'test', clock);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, enabledAt: clock });
+  });
+
   it('keeps a "did not start" alert opened after midnight open until its window ends (code review #1)', async () => {
     await onlyPage('not-started-late');
     await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });

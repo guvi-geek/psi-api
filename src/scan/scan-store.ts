@@ -69,6 +69,11 @@ export interface ScanSettings {
   runs: number;
   updatedAt: Date | null;
   updatedBy: string | null;
+  /**
+   * When the scan was last switched from off to on. A day whose scan time came before this was not meant
+   * to be scanned, so it is never reported as late. Missing: settings saved before this was recorded.
+   */
+  enabledAt?: Date | null;
 }
 
 export const DEFAULT_SETTINGS: ScanSettings = {
@@ -90,6 +95,17 @@ export interface ScanRun {
   startedBy: string;
   startedAt: Date;
   finishedAt: Date | null;
+  /**
+   * When the run first finished. Set once and never cleared, unlike finishedAt, which Retry and a
+   * late second run clear when they reopen the run. Missing: never finished yet.
+   */
+  firstFinishedAt?: Date;
+  /**
+   * When the run was last reopened after finishing (Retry, or a second run queued to a done run).
+   * A run that first finished on time and was reopened after its deadline is not late; one reopened
+   * before its deadline is judged as any running scan, so a Retry that hangs still raises an alert.
+   */
+  reopenedAt?: Date;
   total: number;
   done: number;
   failed: number;
@@ -168,8 +184,33 @@ export class ScanStore {
   async saveSettings(change: Partial<Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies'>>, by: string, now: Date) {
     // Only the fields sent are written: two people changing different settings keep both changes.
     // A field never written reads as its default (settings()).
-    await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: this.settingsName }, { ...change, updatedAt: now, updatedBy: by }, { upsert: true });
+    const fields = { ...change, updatedAt: now, updatedBy: by };
+    if (change.enabled === true) await this.switchOn(fields, now);
+    else await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name: this.settingsName }, fields, { upsert: true });
     return this.settings();
+  }
+
+  /**
+   * A save that turns the scan on. It records `enabledAt` only when the scan really goes from off to on,
+   * decided by the write itself, not by a read before it: two people saving at once (one off, one on)
+   * cannot leave it on with an old `enabledAt`. Each write matches only the state it expects; if another
+   * save changed that state in between, it tries again. A first save (no settings yet) inserts them.
+   */
+  private async switchOn(fields: Partial<ScanSettings>, now: Date): Promise<void> {
+    const name = this.settingsName;
+    for (let tries = 0; tries < 5; tries++) {
+      // Off (or never set): this save switches it on.
+      const switched = await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name, enabled: { $ne: true } } as Filter<ScanSettings>, { ...fields, enabledAt: now });
+      if (switched.matchedCount === 1) return;
+      // Already on: keep its enabledAt.
+      const kept = await update<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name, enabled: true }, fields);
+      if (kept.matchedCount === 1) return;
+      // No settings yet: insert them, switched on now. Another save inserting at once makes this match nothing.
+      // The filter's `name` goes into the inserted document by itself.
+      const inserted = await atomicUpsert<ScanSettings>(this.db, SCAN_COLLECTIONS.settings, { name }, { ...fields, enabledAt: now });
+      if (inserted.upsertedCount === 1) return;
+    }
+    throw new Error('the scan settings kept changing while saving; try again');
   }
 
   pages(): Promise<ScanPage[]> {
@@ -444,7 +485,7 @@ export class ScanStore {
     // Matched, not modified: items already queued by a Retry whose reopen failed change nothing here,
     // but still need the scan reopened.
     if (result.matchedCount === 0) return 0;
-    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: { $in: ['done', 'stopped'] } }, { status: 'running', finishedAt: null });
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: { $in: ['done', 'stopped'] } }, { status: 'running', finishedAt: null, reopenedAt: now });
     // The next day's scan, if it started meanwhile (a Retry at midnight), owns the workers: this day goes
     // back to stopped rather than stay running with no worker to finish it.
     const newer = await count<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: nextDay(scanId) });
@@ -470,7 +511,7 @@ export class ScanStore {
     }
     await insert<ScanItem>(this.db, SCAN_COLLECTIONS.items, item);
     // A scan another worker just marked done takes the new item; a stopped day (a newer scan started) stays stopped.
-    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId, status: 'done' }, { status: 'running', finishedAt: null });
+    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: item.scanId, status: 'done' }, { status: 'running', finishedAt: null, reopenedAt: item.createdAt });
   }
 
   async updateItems(filter: Partial<ScanItem>, fields: Partial<ScanItem>): Promise<void> {
@@ -523,9 +564,14 @@ export class ScanStore {
       count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: 'done' }),
       count<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId, kind: 'scan', status: 'failed' }),
     ]);
-    await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running' }, { status: 'done', finishedAt: now, done, failed });
+    const finished = await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'running' }, { status: 'done', finishedAt: now, done, failed });
+    // The first finish only, and only when this call finished it: a run another process stopped or finished
+    // meanwhile (the update above matched nothing) did not finish here. The late-scan alert reads it.
+    if (finished.matchedCount === 1) {
+      await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, firstFinishedAt: { $exists: false } } as Filter<ScanRun>, { firstFinishedAt: now });
+    }
     // A confirmation queued while this ran keeps the scan going.
-    if ((await openItems()) > 0) await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'done' }, { status: 'running', finishedAt: null });
+    if ((await openItems()) > 0) await update<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId, status: 'done' }, { status: 'running', finishedAt: null, reopenedAt: now });
   }
 
   openIssue(url: string, strategy: Strategy): Promise<PerfIssue | null> {

@@ -22,6 +22,7 @@ import {
   issueTitle,
   istDate,
   istTime,
+  nextDay,
   previousDay,
   RECOVERY_DAYS,
   recoveryComment,
@@ -341,7 +342,7 @@ export class DailyScan {
    * passed with no scan; then, with the scan on, opens one alert issue for a day whose scan is not done by its
    * scan time plus stallAfterHours. One a day: the day's record is claimed before GitHub is called.
    */
-  private async checkStalled(now: Date, settings: { enabled: boolean; timeIst: string }): Promise<void> {
+  private async checkStalled(now: Date, settings: { enabled: boolean; timeIst: string; enabledAt?: Date | null }): Promise<void> {
     const { store, issues, log } = this.options;
     const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
     if (issues) {
@@ -366,8 +367,31 @@ export class DailyScan {
     const day = stallDue(now, settings.timeIst, hours);
     if (!day) return;
     const run = await store.run(day);
+    // The scan switched on after that day was over (India time) was never going to scan it: not late (code review
+    // #1). Without this, switching the scan on reports yesterday as "did not start". A day it was switched on
+    // during starts its scan then, not at the scan time, so its margin counts from then: switched on at 07:30
+    // with a 07:00 scan time and 3 hours, the day is late only after 10:30. A run already started by hand
+    // (Run now) counts from its own start: switching the schedule on later gives it no extra time.
+    if (settings.enabledAt) {
+      const enabledAt = new Date(settings.enabledAt).getTime();
+      if (enabledAt >= Date.parse(`${nextDay(day)}T00:00:00+05:30`)) return;
+      const scanTime = stallDeadline(day, settings.timeIst, 0).getTime();
+      const started = run && run.total > 0 ? new Date(run.startedAt).getTime() : enabledAt;
+      if (now.getTime() < Math.max(scanTime, Math.min(enabledAt, started)) + hours * 3600 * 1000) return;
+    }
     // Done or stopped (a newer scan took over) is not late. A run with no items counts as not started.
     if (run && run.total > 0 && run.status !== 'running') return;
+    // Finished before its deadline and reopened after it, by Retry or a late second run: it was on time, so it is
+    // not late now (code review #4). Reopened before the deadline, it is judged as any running scan, so a Retry
+    // that hangs still raises an alert. A run reopened by older code (no reopenedAt) counts as reopened late.
+    const deadline = stallDeadline(day, settings.timeIst, hours).getTime();
+    if (
+      run?.firstFinishedAt &&
+      new Date(run.firstFinishedAt).getTime() <= deadline &&
+      (!run.reopenedAt || new Date(run.reopenedAt).getTime() > deadline)
+    ) {
+      return;
+    }
     const started = run && run.total > 0 ? run : null;
     if (!issues) {
       if (this.stallLogged !== day) {
