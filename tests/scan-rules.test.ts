@@ -22,6 +22,12 @@ import {
   pauseNote,
   previousDay,
   recoveryCommentByVerdict,
+  stallBody,
+  stallDeadline,
+  stallDue,
+  stallEndComment,
+  stallHoursFrom,
+  stallTitle,
   recoveryCommentWithoutTable,
   sameVersion,
   scoreComparable,
@@ -610,6 +616,79 @@ describe('the start-up version fill (review 2 #3)', () => {
       ['a', '13.7.0'],
       ['b', '13.7.0'],
     ]);
+  });
+});
+
+describe('the late-scan alert (item 4)', () => {
+  // 07:00 IST is 01:30 UTC.
+  it('puts the deadline at the scan time plus the hours, in India time', () => {
+    expect(stallDeadline('2026-12-10', '07:00', 3).toISOString()).toBe('2026-12-10T04:30:00.000Z');
+    expect(stallDeadline('2026-12-10', '22:30', 3).toISOString()).toBe('2026-12-10T20:00:00.000Z'); // 01:30 IST on 11 Dec
+  });
+
+  it("checks today's scan once its deadline is past, and yesterday's while a late deadline crosses midnight", () => {
+    // 09:59 IST: today's deadline (10:00) not reached, so yesterday's is still the one to check. The windows
+    // follow each other with no gap: each runs from one day's deadline to the next day's.
+    expect(stallDue(new Date('2026-12-10T04:29:00Z'), '07:00', 3)).toBe('2026-12-09');
+    expect(stallDue(new Date('2026-12-10T04:30:00Z'), '07:00', 3)).toBe('2026-12-10');
+    expect(stallDue(new Date('2026-12-11T01:00:00Z'), '07:00', 3)).toBe('2026-12-10'); // 06:30 IST next day
+    // Scan time 22:30 IST: the deadline is 01:30 IST the next day, and that day's own deadline is far off.
+    expect(stallDue(new Date('2026-12-10T21:00:00Z'), '22:30', 3)).toBe('2026-12-10'); // 02:30 IST on 11 Dec
+    // 00:30 IST on 11 Dec: 10 Dec's deadline (01:30 on 11 Dec) not reached, so 9 Dec's window is still open.
+    expect(stallDue(new Date('2026-12-10T19:00:00Z'), '22:30', 3)).toBe('2026-12-09');
+    // The widest case: at 00:30 IST on 12 Dec, with a 23:59 scan time and 23 or more hours, 11 Dec's deadline
+    // (late on 12 Dec) is not reached, so the open window is 10 Dec's: the day before yesterday.
+    expect(stallDue(new Date('2026-12-11T19:00:00Z'), '23:59', 23)).toBe('2026-12-10');
+    expect(stallDue(new Date('2026-12-11T19:00:00Z'), '23:59', 23.9)).toBe('2026-12-10');
+    // No gap anywhere: every minute of two days falls in exactly one day's window.
+    for (const [time, hours] of [['07:00', 3], ['22:30', 3], ['23:59', 23.9], ['00:00', 0.5]] as const) {
+      for (let minute = 0; minute < 2 * 24 * 60; minute++) {
+        expect(stallDue(new Date(Date.parse('2026-12-10T00:00:00Z') + minute * 60_000), time, hours)).not.toBeNull();
+      }
+    }
+  });
+
+  it('reads SCAN_ALERT_AFTER_HOURS, falling back to 3 with a warning for a bad value', () => {
+    expect(stallHoursFrom(undefined)).toEqual({ hours: 3, warning: null });
+    expect(stallHoursFrom(' ')).toEqual({ hours: 3, warning: null });
+    expect(stallHoursFrom('1.5')).toEqual({ hours: 1.5, warning: null });
+    for (const bad of ['0', '24', '-2', 'three']) expect(stallHoursFrom(bad)).toMatchObject({ hours: 3, warning: expect.stringContaining('SCAN_ALERT_AFTER_HOURS') });
+  });
+
+  it('says how far the scan got, or that it did not start, and how it ended', () => {
+    const stuck = {
+      scanId: '2026-12-10',
+      timeIst: '07:00',
+      hours: 3,
+      run: { total: 50, done: 20, failed: 2, waiting: 28, trigger: 'schedule' as const, startedAt: new Date('2026-12-10T01:30:00Z') },
+      oldestRunning: { url: 'https://www.guvi.in/', strategy: 'mobile', startedAt: new Date('2026-12-10T02:00:00Z'), leaseUntil: new Date('2026-12-10T02:10:00Z') },
+    };
+    expect(stallTitle(stuck)).toBe('Daily scan late: 2026-12-10 stuck at 22 of 50 items');
+    const body = stallBody(stuck, 'https://ui.test/');
+    expect(body).toContain('was not done by 2026-12-10 10:00 IST, 3 hours later');
+    expect(body).toContain('has 20 of 50 items done, 2 failed, 28 still queued or running');
+    expect(body).toContain('Running longest: https://www.guvi.in/ (mobile), since 2026-12-10 07:30 IST, lease until 2026-12-10 07:40 IST');
+    expect(body).toContain('- Daily scan view: https://ui.test/#/scan');
+    expect(body).toContain('The server cannot report its own downtime');
+    // Every daily item has its result and only second runs hold the scan open (review #6): not "stuck at 50 of 50".
+    const onSecondRuns = {
+      ...stuck,
+      run: { ...stuck.run, done: 48, failed: 2, waiting: 0, secondRuns: 1 },
+      oldestRunning: { ...stuck.oldestRunning, kind: 'confirm' as const },
+    };
+    expect(stallTitle(onSecondRuns)).toBe('Daily scan late: 2026-12-10 waiting on 1 second run');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('1 second run of a drop (same-day confirmation) still queued or running');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('Running longest: https://www.guvi.in/ (mobile, second run)');
+    // Daily items still waiting too: the count of items stays the title.
+    expect(stallTitle({ ...onSecondRuns, run: { ...onSecondRuns.run, done: 40, waiting: 8 } })).toBe('Daily scan late: 2026-12-10 stuck at 42 of 50 items');
+    const none = { ...stuck, run: null, oldestRunning: null };
+    expect(stallTitle(none)).toBe('Daily scan late: 2026-12-10 did not start');
+    expect(stallBody(none, 'https://ui.test')).toContain('No scan was started that day');
+    expect(stallEndComment('2026-12-10', { status: 'done', finishedAt: new Date('2026-12-10T05:15:00Z'), done: 48, failed: 2 })).toBe(
+      'The scan for 2026-12-10 finished at 2026-12-10 10:45 IST: 48 done, 2 failed. Closing.',
+    );
+    expect(stallEndComment('2026-12-10', { status: 'stopped', finishedAt: null, done: 0, failed: 0 })).toContain('was stopped');
+    expect(stallEndComment('2026-12-10', null)).toBe("No scan ran for 2026-12-10. Closing; the next day's scan starts at its scan time.");
   });
 });
 

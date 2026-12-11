@@ -23,6 +23,106 @@ export function nextDay(scanId: string): string {
   return new Date(Date.parse(`${scanId}T00:00:00Z`) + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
+/** Hours after the scan time by which the day's scan should be done; past them, a late scan opens an alert. */
+export const STALL_AFTER_HOURS = 3;
+
+/**
+ * The hours from SCAN_ALERT_AFTER_HOURS: a number above 0 and under 24 (a deadline past the next
+ * day's scan would never be checked). Empty or not such a number: STALL_AFTER_HOURS, with a warning
+ * for a bad value. A bad value never turns anything off.
+ */
+export function stallHoursFrom(value: string | undefined): { hours: number; warning: string | null } {
+  const text = value?.trim();
+  if (!text) return { hours: STALL_AFTER_HOURS, warning: null };
+  const hours = Number(text);
+  if (Number.isFinite(hours) && hours > 0 && hours < 24) return { hours, warning: null };
+  return { hours: STALL_AFTER_HOURS, warning: `SCAN_ALERT_AFTER_HOURS must be a number of hours above 0 and under 24, not "${text}"; using ${STALL_AFTER_HOURS}` };
+}
+
+/** The moment a scan day's scan is due to be done: its scan time (IST) plus `hours`. */
+export function stallDeadline(scanId: string, timeIst: string, hours: number): Date {
+  const [hh, mm] = timeIst.split(':').map(Number) as [number, number];
+  return new Date(Date.parse(`${scanId}T00:00:00+05:30`) + ((hh * 60 + mm) * 60 + hours * 3600) * 1000);
+}
+
+/**
+ * The scan day to check: the latest day whose deadline has passed, while that deadline is under a
+ * day old. Each day's window runs from its deadline to the next day's, so every moment falls in
+ * exactly one. A deadline can be up to 48 hours after its day starts (a scan time under 24 hours
+ * plus under 24 hours), so the day can be today, yesterday or the day before.
+ */
+export function stallDue(now: Date, timeIst: string, hours: number): string | null {
+  const today = istDate(now);
+  for (const day of [today, previousDay(today), previousDay(previousDay(today))]) {
+    const deadline = stallDeadline(day, timeIst, hours).getTime();
+    if (now.getTime() >= deadline && now.getTime() < deadline + 24 * 3600 * 1000) return day;
+  }
+  return null;
+}
+
+/** What a late scan's alert says about how far the scan got. */
+export interface StallState {
+  scanId: string;
+  timeIst: string;
+  hours: number;
+  /**
+   * Null when no scan was started that day. `waiting` counts the daily items still queued or running;
+   * `secondRuns` the same-day second runs of drops, which also keep the scan from finishing.
+   */
+  run: { total: number; done: number; failed: number; waiting: number; secondRuns?: number; trigger: 'schedule' | 'manual'; startedAt: Date } | null;
+  /** The item running longest, when one is: a daily item, or a second run (`kind: 'confirm'`). */
+  oldestRunning: { url: string; strategy: string; kind?: 'scan' | 'confirm'; startedAt: Date | null; leaseUntil: Date | null } | null;
+}
+
+const istClock = (when: Date) => `${istDate(when)} ${istTime(when)} IST`;
+
+export function stallTitle(state: Pick<StallState, 'scanId' | 'run'>): string {
+  if (!state.run) return `Daily scan late: ${state.scanId} did not start`;
+  const { done, failed, total, waiting, secondRuns = 0 } = state.run;
+  // Every daily item has its result, and only second runs hold the scan open: say that, not "stuck at 50 of 50".
+  if (waiting === 0 && secondRuns > 0) return `Daily scan late: ${state.scanId} waiting on ${secondRuns} second run${secondRuns === 1 ? '' : 's'}`;
+  return `Daily scan late: ${state.scanId} stuck at ${done + failed} of ${total} items`;
+}
+
+export function stallBody(state: StallState, publicUrl: string): string {
+  const deadline = istClock(stallDeadline(state.scanId, state.timeIst, state.hours));
+  const lines = [`The daily scan for ${state.scanId} (scan time ${state.timeIst} IST) was not done by ${deadline}, ${state.hours} hours later.`, ''];
+  if (!state.run) {
+    lines.push(
+      'No scan was started that day. The scan starts by itself at the scan time when it is on and at least one page is on, so check the page list and the server log.',
+    );
+  } else {
+    const { run } = state;
+    lines.push(
+      `It started at ${istClock(run.startedAt)} (${run.trigger === 'manual' ? 'Run now' : 'scheduled'}) and has ${run.done} of ${run.total} items done, ${run.failed} failed, ${run.waiting} still queued or running.`,
+    );
+    if (run.secondRuns) {
+      lines.push(`${run.secondRuns} second run${run.secondRuns === 1 ? '' : 's'} of a drop (same-day confirmation) still queued or running, which also keep the scan from finishing.`);
+    }
+    if (state.oldestRunning) {
+      const item = state.oldestRunning;
+      lines.push(
+        '',
+        `Running longest: ${item.url} (${item.strategy}${item.kind === 'confirm' ? ', second run' : ''}), since ${item.startedAt ? istClock(item.startedAt) : 'an unknown time'}${item.leaseUntil ? `, lease until ${istClock(item.leaseUntil)}` : ''}.`,
+      );
+    }
+  }
+  lines.push(
+    '',
+    `- Daily scan view: ${publicUrl.replace(/\/+$/, '')}/#/scan`,
+    '',
+    'This issue closes by itself when the scan finishes. The server cannot report its own downtime: this alert covers a scan that did not start, or stalled, while the server was up.',
+  );
+  return lines.join('\n');
+}
+
+/** The comment that closes a late scan's alert. */
+export function stallEndComment(scanId: string, run: { status: string; finishedAt: Date | null; done: number; failed: number } | null): string {
+  if (!run) return `No scan ran for ${scanId}. Closing; the next day's scan starts at its scan time.`;
+  if (run.status === 'stopped') return `The scan for ${scanId} was stopped: a newer scan started. Closing.`;
+  return `The scan for ${scanId} finished${run.finishedAt ? ` at ${istClock(run.finishedAt)}` : ''}: ${run.done} done, ${run.failed} failed. Closing.`;
+}
+
 /** The IST day before a scan day ("2026-12-08" → "2026-12-07"). */
 export function previousDay(scanId: string): string {
   return new Date(Date.parse(`${scanId}T00:00:00Z`) - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);

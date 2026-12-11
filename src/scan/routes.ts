@@ -92,7 +92,13 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     if (!scan) return off(reply);
     const { store } = scan;
     const today = istDate(now());
-    const [settings, lastRun, pages, openIssues] = await Promise.all([store.settings(), store.latestRun(today), store.pages(), store.openIssues()]);
+    const [settings, lastRun, pages, openIssues, openAlerts] = await Promise.all([
+      store.settings(),
+      store.latestRun(today),
+      store.pages(),
+      store.openIssues(),
+      store.openAlerts(),
+    ]);
     const allItems = lastRun ? await store.items(lastRun.scanId) : [];
     const items = allItems.filter((item) => item.kind === 'scan');
     const confirmOf = new Map(allItems.filter((item) => item.kind === 'confirm').map((item) => [`${item.url} ${item.strategy}`, item]));
@@ -119,6 +125,8 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
       today,
       settings: { enabled: settings.enabled, timeIst: settings.timeIst, strategies: settings.strategies, runs: settings.runs, updatedAt: settings.updatedAt, updatedBy: settings.updatedBy },
       issues: { on: scan.issuesOn, repo: scan.issuesRepo, offReason: scan.issuesOffReason },
+      // Late-scan alerts still open: a day whose scan did not start, or stalled, past its deadline.
+      lateScans: openAlerts.map((alert) => ({ scanId: alert.scanId, issueNumber: alert.issueNumber, issueUrl: alert.issueUrl })),
       lastRun,
       retryable,
       results,

@@ -34,6 +34,7 @@ import { assessMeasurement } from './validity.js';
 import { DailyScan } from './scan/daily-scan.js';
 import { issueClientFromEnv } from './scan/github.js';
 import { registerScanRoutes } from './scan/routes.js';
+import { stallHoursFrom } from './scan/rules.js';
 import { SCAN_INDEXES, ScanStore } from './scan/scan-store.js';
 
 loadEnv();
@@ -709,6 +710,7 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
       } catch (error) {
         issuesError = error instanceof Error ? error.message : String(error);
       }
+      const stallHours = stallHoursFrom(process.env.SCAN_ALERT_AFTER_HOURS);
       const scan = scanOff
         ? null
         : new DailyScan({
@@ -719,7 +721,9 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
             ...(issuesError ? { issuesOffReason: issuesError } : {}),
             publicUrl: process.env.PSI_PUBLIC_URL?.trim() || DEFAULT_PUBLIC_URL,
             log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
+            stallAfterHours: stallHours.hours,
           });
+      if (stallHours.warning) console.warn(`psi-api: ${stallHours.warning}`);
       const app = buildServer({ store, scan, scanOffReason });
 
       if (!process.env.PSI_API_KEY) {

@@ -19,6 +19,16 @@ export function LastScan({ data, onRun, onRetry }: { data: ScanState; onRun: () 
   return (
     <div className="panel">
       <h2 className="panel-title">Last scan</h2>
+      {(data.lateScans ?? []).map((late) => (
+        <p key={late.scanId} className="alert alert-warn">
+          Late: the scan for {late.scanId} was not done in time.{' '}
+          {late.issueUrl && (
+            <a href={late.issueUrl} target="_blank" rel="noreferrer">
+              Issue #{late.issueNumber}
+            </a>
+          )}
+        </p>
+      ))}
       {run ? (
         <dl className="facts scan-facts">
           <div>
