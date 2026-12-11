@@ -1,6 +1,6 @@
 /**
  * The UI server's daily count of PSI requests (item 7). One document per India day in `psiCalls`,
- * `{ _id: 'YYYY-MM-DD', calls, updatedAt }`, raised by `$inc` with upsert: every server process on the
+ * `{ _id: 'YYYY-MM-DD', calls, updatedAt }` (the latest counted request's time), raised by `$inc` with upsert: every server process on the
  * database adds to the same day, so the count covers all of them. No index is needed beyond `_id`.
  * The CLI does not count: it never connects to MongoDB, so the number covers the server only.
  * Counting is not the measurement: a count that fails is logged and never fails or slows a run.
@@ -49,7 +49,7 @@ export class PsiCallCounter {
   /** Adds one request to its India day; resolves once stored. */
   async add(at: Date): Promise<void> {
     const write = () =>
-      increment<PsiCallDay>(this.db(), PSI_CALLS_COLLECTION, { _id: istDate(at) }, { calls: 1 }, { updatedAt: at }, { upsert: true });
+      increment<PsiCallDay>(this.db(), PSI_CALLS_COLLECTION, { _id: istDate(at) }, { calls: 1 }, { max: { updatedAt: at } }, { upsert: true });
     try {
       await write();
     } catch (error) {
@@ -91,7 +91,8 @@ export class PsiCallCounter {
 export function psiDailyQuotaFromEnv(env: Record<string, string | undefined>): { value: number; warning: string | null } {
   const raw = env.PSI_DAILY_QUOTA?.trim();
   if (!raw) return { value: DEFAULT_PSI_DAILY_QUOTA, warning: null };
-  const value = Number(raw);
+  // Digits only: Number() would also take 1e4, 0x10 or 0b1 as whole numbers.
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
   if (Number.isSafeInteger(value) && value > 0) return { value, warning: null };
   return {
     value: DEFAULT_PSI_DAILY_QUOTA,

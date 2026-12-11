@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { closeMongo, connectMongo, getDBName } from '../src/db/mongo.js';
+import { closeMongo, connectMongo, findOne, getDBName } from '../src/db/mongo.js';
 import { DEFAULT_PSI_DAILY_QUOTA, PsiCallCounter, psiDailyQuotaFromEnv } from '../src/psi-calls.js';
 import { FileStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
@@ -31,6 +31,8 @@ describe('PSI_DAILY_QUOTA', () => {
       expect(parsed.warning).not.toContain(bad);
     }
     expect(psiDailyQuotaFromEnv({ PSI_DAILY_QUOTA: '0' }).value).toBe(DEFAULT_PSI_DAILY_QUOTA);
+    // Number() reads these as whole numbers; they are not digits (code review #6).
+    for (const odd of ['1e4', '0x10', '0b1', '+5']) expect(psiDailyQuotaFromEnv({ PSI_DAILY_QUOTA: odd }).value).toBe(DEFAULT_PSI_DAILY_QUOTA);
   });
 });
 
@@ -53,10 +55,10 @@ describe('the daily PSI call count in /health and the measurements', () => {
     }
   });
 
-  it('keeps the old /health fields and adds the count and the quota: null without a counter', async () => {
+  it('keeps the old /health fields and adds the count and the quota: both null without a counter', async () => {
     const app = buildServer({ store: new FileStore() });
     const body = (await app.inject({ method: 'GET', url: '/health' })).json();
-    expect(body).toMatchObject({ status: 'ok', apiKeyConfigured: true, activeJobs: 0, psiCallsToday: null, psiDailyQuota: DEFAULT_PSI_DAILY_QUOTA });
+    expect(body).toMatchObject({ status: 'ok', apiKeyConfigured: true, activeJobs: 0, psiCallsToday: null, psiDailyQuota: null });
     expect(body).toHaveProperty('uptimeSeconds');
     expect(body).toHaveProperty('cacheEntries');
     await app.close();
@@ -121,6 +123,11 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     const lastMinute = new Date(Date.parse(`${clock.toISOString().slice(0, 10)}T23:59:00+05:30`));
     await one.add(lastMinute);
     expect(await one.calls(lastMinute)).toBe(5);
+    // The day's updatedAt is its latest counted request, even when an older one lands last (code review #7).
+    await one.add(new Date(lastMinute.getTime() - 3_600_000));
+    expect(await one.calls(lastMinute)).toBe(6);
+    const day = await findOne<{ updatedAt: Date }>(getDBName(), 'psiCalls', { _id: lastMinute.toISOString().slice(0, 10) } as never);
+    expect(day?.updatedAt).toEqual(lastMinute);
     clock = new Date(lastMinute.getTime() + 60_000);
     expect(await one.calls()).toBe(0);
     await one.add(clock);

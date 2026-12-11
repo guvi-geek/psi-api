@@ -1201,7 +1201,7 @@ curl http://127.0.0.1:3939/health
 # {"status":"ok","uptimeSeconds":42,"apiKeyConfigured":true,"cacheEntries":0,"activeJobs":0,"psiCallsToday":1240,"psiDailyQuota":25000}
 ```
 
-`psiCallsToday` counts every HTTP request the server sent to PSI today (India day), retries included, since each one uses quota: report runs from the UI and the API, and the daily scan. Every server on the same database adds to one count. The CLI's calls are not counted. A count that fails to save is logged (at most every 10 minutes) and never fails a measurement. It is `null` when the count cannot be read within a second, so `/health` still answers. `psiDailyQuota` is `PSI_DAILY_QUOTA` (default 25,000); nothing is limited by it.
+`psiCallsToday` counts every HTTP request the server sent to PSI today (India day), retries included, since each one uses quota: report runs from the UI and the API, and the daily scan. Every server on the same database adds to one count. The CLI's calls are not counted. A count that fails to save is logged (at most every 10 minutes) and never fails a measurement. It is `null` when the count cannot be read within a second, so `/health` still answers. `psiDailyQuota` is `PSI_DAILY_QUOTA` (default 25,000); nothing is limited by it. Both are `null` from a server started without the counter (tests). The UI's top bar shows the count beside the API key badge, reads it again when a run finishes, and says "unavailable" when the count could not be read.
 
 ---
 

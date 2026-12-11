@@ -186,7 +186,7 @@ export interface ServerOptions {
   scanOffReason?: string;
   /** Counts the server's PSI requests a day (item 7). Without it, /health says null. */
   psiCalls?: PsiCallCounter | null;
-  /** The daily PSI quota /health names beside the count. Defaults to DEFAULT_PSI_DAILY_QUOTA. */
+  /** The daily PSI quota /health names beside the count, with a counter only. Defaults to DEFAULT_PSI_DAILY_QUOTA. */
   psiDailyQuota?: number;
 }
 
@@ -474,10 +474,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),
     cacheEntries: reportCache.size,
     activeJobs: [...jobs.values()].filter((job) => job.status === 'running').length,
-    // Today's PSI requests (India day), from every process on this database. Null with no counter, or when
-    // it cannot be read in time: /health still answers.
+    // Today's PSI requests (India day), from every process on this database. Null when it cannot be read in
+    // time: /health still answers. A server that does not count (no counter) gives null for both, so the UI
+    // tells "not counted" (no quota) from "counted, not readable now" (a quota, no count).
     psiCallsToday: options.psiCalls ? await options.psiCalls.todayOrNull() : null,
-    psiDailyQuota: options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA,
+    psiDailyQuota: options.psiCalls ? (options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA) : null,
   }));
 
   const reportHandler = async (req: FastifyRequest, reply: FastifyReply) => {

@@ -108,18 +108,23 @@ export async function update<T extends Document>(
     : target.updateOne(filter, change, { upsert: options.upsert ?? false });
 }
 
-/** Adds to counters (`$inc`), with `set` fields beside them. With upsert, a missing document starts from 0. */
+/**
+ * Adds to counters (`$inc`). Beside them, `set` fields are written as given and `max` fields only when
+ * larger than the stored value (`$max`), so a time written by writes that land out of order never goes
+ * back. With upsert, a missing document starts from 0.
+ */
 export async function increment<T extends Document>(
   db: string,
   name: string,
   filter: Filter<T>,
   inc: Record<string, number>,
-  set: Partial<T> = {},
+  fields: { set?: Partial<T>; max?: Partial<T> } = {},
   options: { upsert?: boolean } = {},
 ) {
   if (Object.keys(inc).length === 0) throw new Error('increment needs at least one counter');
   const change: Document = { $inc: inc };
-  if (Object.keys(set).length > 0) change.$set = set;
+  if (fields.set && Object.keys(fields.set).length > 0) change.$set = fields.set;
+  if (fields.max && Object.keys(fields.max).length > 0) change.$max = fields.max;
   return collection<T>(db, name).updateOne(filter, change, { upsert: options.upsert ?? false });
 }
 
