@@ -479,6 +479,29 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
   });
 
+  it('keeps a "did not start" alert opened after midnight open until its window ends (code review #1)', async () => {
+    await onlyPage('not-started-late');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    // The server was down all of day D and comes back at 02:00 IST the next morning: D's window (to 10:00) is open.
+    clock = new Date(clock.getTime() + 18.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    const closing = `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`;
+    // A minute later it stays open: before the fix it closed here, at the first tick after midnight.
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === closing)).toBe(false);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(day);
+    // Once D's window ends (10:00 the next morning), it closes.
+    clock = new Date(clock.getTime() + 8.5 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === closing)).toBe(true);
+  });
+
   it('opens no alert with the scan off, and only logs once with the issue flow off (item 4)', async () => {
     await onlyPage('stall-off');
     const issues = new FakeIssues();

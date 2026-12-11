@@ -31,6 +31,7 @@ import {
   sameVersion,
   STALL_AFTER_HOURS,
   stallBody,
+  stallDeadline,
   stallDue,
   stallEndComment,
   stallTitle,
@@ -346,8 +347,11 @@ export class DailyScan {
     if (issues) {
       for (const alert of await store.openAlerts()) {
         const run = await store.run(alert.scanId);
-        // Still running, or a day not over yet with no scan: leave it open.
-        if (run?.status === 'running' || (!run && alert.scanId >= istDate(now))) continue;
+        // Still running: leave it open. With no scan, leave it open until the day's window has ended (its
+        // deadline plus a day, as stallDue checks it), not at midnight: the deadline can fall after midnight
+        // (a late scan time), and a server back after an outage can open the alert early the next morning.
+        if (run?.status === 'running') continue;
+        if (!run && now.getTime() < stallDeadline(alert.scanId, settings.timeIst, hours).getTime() + 24 * 3600 * 1000) continue;
         try {
           await issues.comment(alert.issueNumber!, stallEndComment(alert.scanId, run));
           await issues.close(alert.issueNumber!);
