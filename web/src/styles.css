@@ -2115,17 +2115,40 @@ a.tab:hover {
 .scan-time-input[aria-invalid='true'] {
   border-color: var(--bad);
 }
-.scan-settings-foot {
+/* The head: the title, then what Save would do (or when the settings last changed), then Save itself.
+   Save lives here rather than in a row of its own below, so the panel keeps one row per setting. */
+.scan-settings-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
+  gap: 10px;
+  margin-bottom: 8px;
+  min-width: 0;
 }
-.scan-settings-meta {
-  margin: 8px 0 0;
+.scan-settings-head .panel-title {
+  margin: 0;
+  flex: 0 0 auto;
+}
+.scan-settings-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
   font-size: 12px;
+  color: var(--muted);
+}
+.scan-settings-status.is-dirty {
+  color: var(--warn);
+}
+/* A button sized for a settings row (28px, the height of the switch and time field's line), not a page action. */
+.button-compact {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.button-quiet.button-compact {
+  padding: 0 6px;
 }
 /* A toggle switch: a real checkbox (role="switch") with a track drawn beside it. */
 .switch {
