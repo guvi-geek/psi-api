@@ -65,18 +65,23 @@ export interface StallState {
   scanId: string;
   timeIst: string;
   hours: number;
-  /** Null when no scan was started that day. */
-  run: { total: number; done: number; failed: number; waiting: number; trigger: 'schedule' | 'manual'; startedAt: Date } | null;
-  /** The item running longest, when one is. */
-  oldestRunning: { url: string; strategy: string; startedAt: Date | null; leaseUntil: Date | null } | null;
+  /**
+   * Null when no scan was started that day. `waiting` counts the daily items still queued or running;
+   * `secondRuns` the same-day second runs of drops, which also keep the scan from finishing.
+   */
+  run: { total: number; done: number; failed: number; waiting: number; secondRuns?: number; trigger: 'schedule' | 'manual'; startedAt: Date } | null;
+  /** The item running longest, when one is: a daily item, or a second run (`kind: 'confirm'`). */
+  oldestRunning: { url: string; strategy: string; kind?: 'scan' | 'confirm'; startedAt: Date | null; leaseUntil: Date | null } | null;
 }
 
 const istClock = (when: Date) => `${istDate(when)} ${istTime(when)} IST`;
 
 export function stallTitle(state: Pick<StallState, 'scanId' | 'run'>): string {
-  return state.run
-    ? `Daily scan late: ${state.scanId} stuck at ${state.run.done + state.run.failed} of ${state.run.total} items`
-    : `Daily scan late: ${state.scanId} did not start`;
+  if (!state.run) return `Daily scan late: ${state.scanId} did not start`;
+  const { done, failed, total, waiting, secondRuns = 0 } = state.run;
+  // Every daily item has its result, and only second runs hold the scan open: say that, not "stuck at 50 of 50".
+  if (waiting === 0 && secondRuns > 0) return `Daily scan late: ${state.scanId} waiting on ${secondRuns} second run${secondRuns === 1 ? '' : 's'}`;
+  return `Daily scan late: ${state.scanId} stuck at ${done + failed} of ${total} items`;
 }
 
 export function stallBody(state: StallState, publicUrl: string): string {
@@ -91,11 +96,14 @@ export function stallBody(state: StallState, publicUrl: string): string {
     lines.push(
       `It started at ${istClock(run.startedAt)} (${run.trigger === 'manual' ? 'Run now' : 'scheduled'}) and has ${run.done} of ${run.total} items done, ${run.failed} failed, ${run.waiting} still queued or running.`,
     );
+    if (run.secondRuns) {
+      lines.push(`${run.secondRuns} second run${run.secondRuns === 1 ? '' : 's'} of a drop (same-day confirmation) still queued or running, which also keep the scan from finishing.`);
+    }
     if (state.oldestRunning) {
       const item = state.oldestRunning;
       lines.push(
         '',
-        `Running longest: ${item.url} (${item.strategy}), since ${item.startedAt ? istClock(item.startedAt) : 'an unknown time'}${item.leaseUntil ? `, lease until ${istClock(item.leaseUntil)}` : ''}.`,
+        `Running longest: ${item.url} (${item.strategy}${item.kind === 'confirm' ? ', second run' : ''}), since ${item.startedAt ? istClock(item.startedAt) : 'an unknown time'}${item.leaseUntil ? `, lease until ${istClock(item.leaseUntil)}` : ''}.`,
       );
     }
   }

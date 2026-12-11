@@ -378,7 +378,18 @@ export class DailyScan {
       scanId: day,
       timeIst: settings.timeIst,
       hours,
-      run: started && progress ? { total: started.total, done: progress.done, failed: progress.failed, waiting: progress.waiting, trigger: started.trigger, startedAt: started.startedAt } : null,
+      run:
+        started && progress
+          ? {
+              total: started.total,
+              done: progress.done,
+              failed: progress.failed,
+              waiting: progress.waiting,
+              secondRuns: progress.secondRuns,
+              trigger: started.trigger,
+              startedAt: started.startedAt,
+            }
+          : null,
       oldestRunning: progress?.oldestRunning ? { ...progress.oldestRunning, startedAt: progress.oldestRunning.startedAt ?? null, leaseUntil: progress.oldestRunning.leaseUntil ?? null } : null,
     };
     let opened: { number: number; url: string; assigned?: boolean };

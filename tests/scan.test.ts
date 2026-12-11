@@ -443,6 +443,26 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
   });
 
+  it('names a scan held open only by a second run past its deadline, not "stuck at 1 of 1" (review #6)', async () => {
+    await onlyPage('stall-second-run');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // Day 4: the daily item drops, so a second run is queued; it never runs.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    const { scanId } = await scan.runNow('test');
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(70) });
+    expect((await store.progress(scanId)).secondRuns).toBe(1);
+    await scanOn();
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine.map((opened) => opened.title)).toEqual([`Daily scan late: ${scanId} waiting on 1 second run`]);
+    expect(mine[0]!.body).toContain('has 1 of 1 items done, 0 failed, 0 still queued or running');
+    expect(mine[0]!.body).toContain('1 second run of a drop (same-day confirmation) still queued or running');
+  });
+
   it('opens a "did not start" alert for a day with no page on, and closes it once the day has passed (item 4)', async () => {
     await onlyPage('not-started');
     await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
