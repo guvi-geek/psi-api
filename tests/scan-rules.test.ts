@@ -4,10 +4,13 @@ import { buildServer } from '../src/server.js';
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
 import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
-import { GitHubIssues, issueClientFromEnv } from '../src/scan/github.js';
+import { GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
+  changesLink,
+  changesSection,
+  judgedGood,
   dropKind,
   frozenBaseline,
   isDrop,
@@ -607,6 +610,195 @@ describe('the start-up version fill (review 2 #3)', () => {
       ['a', '13.7.0'],
       ['b', '13.7.0'],
     ]);
+  });
+});
+
+describe('the issue owner and the changes window (item 1)', () => {
+  it('reads the owner and the website repository from the host settings, all optional', () => {
+    const client = issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't' })!;
+    // Not set: no assignee, and the qwik-guvi main default, as before these settings existed.
+    expect(client.assignee).toBeNull();
+    expect(client.changes).toEqual({ repo: 'guvi-geek/qwik-guvi', branch: 'main' });
+    const set = issueClientFromEnv({
+      GITHUB_ISSUES_TOKEN: 't',
+      GITHUB_ISSUES_ASSIGNEE: ' @Some-Owner ',
+      GITHUB_CHANGES_REPO: 'guvi-geek/site',
+      GITHUB_CHANGES_BRANCH: 'release/2026',
+    })!;
+    expect(set.assignee).toBe('Some-Owner');
+    expect(set.changes).toEqual({ repo: 'guvi-geek/site', branch: 'release/2026' });
+    expect(issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: '' })!.assignee).toBeNull();
+  });
+
+  it('says why the issue flow is off: a missing token, or the real reason a bad repo gives (PR #24 review)', () => {
+    const scan = (options: { issues?: IssueClient | null; issuesOffReason?: string }) =>
+      new DailyScan({ store: {} as ScanStore, reports: {} as ReportStore, issues: null, publicUrl: 'https://ui.test', log: { info() {}, warn() {} }, ...options });
+    expect(scan({}).issuesOffReason).toBe('GITHUB_ISSUES_TOKEN is not set');
+    // The server passes the error a malformed GITHUB_ISSUES_REPO gave: that is what the log and the Settings panel show.
+    let repoError = '';
+    try {
+      issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_REPO: 'not a repo' });
+    } catch (error) {
+      repoError = (error as Error).message;
+    }
+    expect(scan({ issuesOffReason: repoError }).issuesOffReason).toBe('GITHUB_ISSUES_REPO must be owner/name, not "not a repo"');
+    // The flow on: no reason.
+    expect(scan({ issues: issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't' }) }).issuesOffReason).toBeNull();
+  });
+
+  it('warns about a bad optional setting and uses its default, so drop issues still open (PR #24 review)', () => {
+    for (const [name, value, message, expected] of [
+      ['GITHUB_ISSUES_ASSIGNEE', 'owner@guvi.in', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login, not "owner@guvi.in": drop issues open without an owner/, { assignee: null }],
+      ['GITHUB_ISSUES_ASSIGNEE', 'two words', /GITHUB_ISSUES_ASSIGNEE must be a GitHub login/, { assignee: null }],
+      ['GITHUB_ISSUES_ASSIGNEE', 'bad--login', /GITHUB_ISSUES_ASSIGNEE/, { assignee: null }],
+      ['GITHUB_CHANGES_REPO', 'not a repo', /GITHUB_CHANGES_REPO must be owner\/name, not "not a repo": the commit link uses guvi-geek\/qwik-guvi/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
+      ['GITHUB_CHANGES_BRANCH', 'a b', /GITHUB_CHANGES_BRANCH must be a branch name, not "a b": the commit link uses main/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
+      ['GITHUB_CHANGES_BRANCH', '../x', /GITHUB_CHANGES_BRANCH/, { changes: { repo: 'guvi-geek/qwik-guvi', branch: 'main' } }],
+    ] as const) {
+      const warnings: string[] = [];
+      const client = issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', [name]: value }, fetch, (warning) => warnings.push(warning));
+      // The client is still made: the issue flow stays on, with the default for that one setting.
+      expect(client).not.toBeNull();
+      expect(client).toMatchObject({ repo: 'guvi-geek/psi-api', ...expected });
+      expect(warnings).toEqual([expect.stringMatching(message)]);
+    }
+    // One bad setting does not throw away the good ones.
+    const mixed = issueClientFromEnv(
+      { GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'G-Jagadeesan', GITHUB_CHANGES_REPO: 'guvi-geek/site', GITHUB_CHANGES_BRANCH: 'a b' },
+      fetch,
+      () => undefined,
+    )!;
+    expect(mixed).toMatchObject({ assignee: 'G-Jagadeesan', changes: { repo: 'guvi-geek/site', branch: 'main' } });
+    // Good values give no warning; without a callback a bad one is quiet, never a throw.
+    const none: string[] = [];
+    issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'G-Jagadeesan' }, fetch, (warning) => none.push(warning));
+    expect(none).toEqual([]);
+    expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_ASSIGNEE: 'two words' })).not.toThrow();
+    // Only where issues open stays required to be well formed: without it there is no issue flow.
+    expect(() => issueClientFromEnv({ GITHUB_ISSUES_TOKEN: 't', GITHUB_ISSUES_REPO: 'not a repo' })).toThrow(/GITHUB_ISSUES_REPO must be owner\/name/);
+  });
+
+  it('assigns the owner, and opens unassigned (keeping the label) when GitHub refuses the login', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let refuse: 'assignee' | 'both' | 'none' = 'none';
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      bodies.push(body);
+      if ((refuse === 'assignee' || refuse === 'both') && body.assignees) return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+      if (refuse === 'both' && body.labels) return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+      return new Response(JSON.stringify({ number: 7, html_url: 'https://github.com/a/b/issues/7' }), { status: 201 });
+    }) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl);
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toEqual({ number: 7, url: 'https://github.com/a/b/issues/7', assigned: true });
+    expect(bodies.at(-1)).toMatchObject({ labels: ['perf-drop'], assignees: ['owner'] });
+    // A login GitHub cannot assign: the issue opens without it, label kept, and says so.
+    refuse = 'assignee';
+    bodies.length = 0;
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [['perf-drop'], undefined],
+    ]);
+    // Refused for the label too: the assignee goes first, then the label; the drop is never lost.
+    refuse = 'both';
+    bodies.length = 0;
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [['perf-drop'], undefined],
+      [undefined, undefined],
+    ]);
+  });
+
+  it('counts a day as good only when the 10 point rule judged it (review #4)', () => {
+    const on = (version: string, score: number) => ({ ...day(score), lighthouseVersion: version });
+    const oldDays = [90, 91, 89].map((score) => on('13.6.0', score));
+    const judged =baselineOf([on('13.7.0', 90), on('13.7.0', 91), on('13.7.0', 89)], '13.7.0')!;
+    const scanDay = (drop: boolean, extra: object = {}) => ({ baseline: judged, lighthouseVersion: '13.7.0', drop, ...extra });
+    expect(judgedGood(scanDay(false))).toBe(true);
+    // A drop its second run did not confirm is noise: still good. A confirmed or pending one is not.
+    expect(judgedGood(scanDay(true, { confirmed: false }))).toBe(true);
+    expect(judgedGood(scanDay(true, { confirmed: true }))).toBe(false);
+    expect(judgedGood(scanDay(true))).toBe(false);
+    // Not judged by score: no baseline yet, the rule paused after an update, or a day on another version.
+    expect(judgedGood({ baseline: null, lighthouseVersion: '13.7.0', drop: false })).toBe(false);
+    expect(judgedGood({ baseline: baselineOf(oldDays, '13.7.0')!, lighthouseVersion: '13.7.0', drop: false })).toBe(false);
+    expect(judgedGood(scanDay(false, { lighthouseVersion: '13.8.0' }))).toBe(false);
+    // A baseline saved before versions were stored (no version, no scoreRule) judged as before.
+    expect(judgedGood({ baseline: { lighthouseVersion: undefined, scoreRule: undefined }, drop: false })).toBe(true);
+  });
+
+  /** A fake GitHub that answers as the real one did on a test repository (see the PR for the recorded replies). */
+  function realisticGitHub(behaviour: { refuseLogin?: string; refuseLabel?: string; dropAssigneesSilently?: boolean }) {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { labels?: string[]; assignees?: string[] };
+      bodies.push(body);
+      const errors = [
+        ...(body.assignees?.includes(behaviour.refuseLogin ?? '\0')
+          ? [{ message: `assignees ${behaviour.refuseLogin} cannot be assigned to this issue`, resource: 'Issue', field: 'assignees', code: 'invalid' }]
+          : []),
+        ...(body.labels?.includes(behaviour.refuseLabel ?? '\0') ? [{ value: behaviour.refuseLabel, resource: 'Label', field: 'name', code: 'invalid' }] : []),
+      ];
+      if (errors.length) return new Response(JSON.stringify({ message: 'Validation Failed', errors }), { status: 422 });
+      const assignees = behaviour.dropAssigneesSilently ? [] : (body.assignees ?? []).map((login) => ({ login }));
+      return new Response(JSON.stringify({ number: 7, html_url: 'https://github.com/a/b/issues/7', assignees, labels: (body.labels ?? []).map((name) => ({ name })) }), { status: 201 });
+    }) as unknown as typeof fetch;
+    return { client: new GitHubIssues('t', 'a/b', fetchImpl), bodies };
+  }
+
+  it('drops only what GitHub names: a refused label keeps a valid owner (self-review #3, checked against GitHub)', async () => {
+    const { client, bodies } = realisticGitHub({ refuseLabel: 'perf-drop' });
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toEqual({ number: 7, url: 'https://github.com/a/b/issues/7', assigned: true });
+    expect(bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['owner']],
+      [undefined, ['owner']],
+    ]);
+    // A login GitHub names: dropped, the label kept, and reported unassigned.
+    const refusedLogin = realisticGitHub({ refuseLogin: 'nobody' });
+    expect(await refusedLogin.client.open('t', 'b', ['perf-drop'], ['nobody'])).toMatchObject({ assigned: false });
+    expect(refusedLogin.bodies.map((body) => [body.labels, body.assignees])).toEqual([
+      [['perf-drop'], ['nobody']],
+      [['perf-drop'], undefined],
+    ]);
+    // Both named at once: both dropped in one retry.
+    const both = realisticGitHub({ refuseLogin: 'nobody', refuseLabel: 'perf-drop' });
+    expect(await both.client.open('t', 'b', ['perf-drop'], ['nobody'])).toMatchObject({ assigned: false });
+    expect(both.bodies).toHaveLength(2);
+  });
+
+  it('reports an owner GitHub dropped without an error as not assigned (self-review #2)', async () => {
+    // GitHub opens the issue (201) but keeps no assignee when the token may not assign in the repository.
+    const { client } = realisticGitHub({ dropAssigneesSilently: true });
+    expect(await client.open('t', 'b', ['perf-drop'], ['owner'])).toMatchObject({ number: 7, assigned: false });
+    // Logins compare without case, as GitHub's do.
+    expect(await realisticGitHub({}).client.open('t', 'b', [], ['Owner'])).toMatchObject({ assigned: true });
+  });
+
+  it('links the website commits of the window in whole days, taking in the drop day', () => {
+    // GitHub reads the dates as UTC midnight (05:30 in India): `until` is the day after the drop day.
+    expect(changesLink({ repo: 'guvi-geek/qwik-guvi', branch: 'main', since: '2026-12-08', until: '2026-12-10' })).toBe(
+      'https://github.com/guvi-geek/qwik-guvi/commits/main/?since=2026-12-08&until=2026-12-11',
+    );
+    expect(changesLink({ repo: 'a/b', branch: 'release/v 2', since: '2026-12-31', until: '2026-12-31' })).toBe(
+      'https://github.com/a/b/commits/release/v%202/?since=2026-12-31&until=2027-01-01',
+    );
+  });
+
+  it('puts only dates and the link in the issue: no commit titles or authors, and names the start day', () => {
+    const window = { repo: 'guvi-geek/qwik-guvi', branch: 'main', since: '2026-12-08', sinceIsLastGood: true, until: '2026-12-10' };
+    const section = changesSection(window);
+    expect(section).toContain('website commits dated between 2026-12-08, the last good day, and 2026-12-10, the drop day');
+    // By commit date, and it says what that leaves out (review #7).
+    expect(section).toContain('The list goes by commit date: a commit dated earlier but merged in this window without a merge commit is not in it.');
+    expect(section).toContain('https://github.com/guvi-geek/qwik-guvi/commits/main/?since=2026-12-08&until=2026-12-11');
+    expect(section).toContain('(needs access to guvi-geek/qwik-guvi)');
+    expect(section).toContain('A drop can also have no code cause');
+    expect(changesSection({ ...window, sinceIsLastGood: false })).toContain('2026-12-08, the oldest baseline day (no earlier day in the last 30 was judged good)');
+    const options = { url: 'https://www.guvi.in/', strategy: 'mobile' as const, scanId: '2026-12-10', baseline: baselineOf([day(92), day(90), day(91)])!, today: day(71, 'FAIL'), todayReportId: 't', confirmReportId: 'c', publicUrl: 'https://ui.test' };
+    expect(issueBody({ ...options, changes: window })).toContain('**What changed:**');
+    // Without a window (no earlier day kept), no section.
+    expect(issueBody(options)).not.toContain('What changed');
   });
 });
 
