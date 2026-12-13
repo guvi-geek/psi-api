@@ -505,6 +505,26 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect((await store.settings()).enabledAt).toEqual(first);
   });
 
+  it('gives a scan started by moving the scan time earlier its full margin, not an alert at once (self-review #2)', async () => {
+    await onlyPage('time-moved');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    // On since 07:30 with a 23:00 scan time; today's scan has not run.
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '23:00' }, 'test', clock);
+    // 10:30: the scan time moves to 07:00. The next tick starts today's scan; 07:00 + 3 hours has passed.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await store.saveSettings({ timeIst: '07:00' }, 'test', clock);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(day)).map((opened) => opened.title);
+    expect((await store.run(day))?.status).toBe('running');
+    expect(mine()).toEqual([]);
+    // 13:30, 3 hours after it started, still stuck: late.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(mine()).toEqual([`Daily scan late: ${day} stuck at 0 of 1 items`]);
+  });
+
   it('opens no alert for a run that finished on time and was reopened later by a second run (review #4)', async () => {
     await onlyPage('reopened');
     await scanOn();

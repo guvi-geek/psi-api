@@ -376,13 +376,13 @@ export class DailyScan {
     // during starts its scan then, not at the scan time, so its margin counts from then: switched on at 07:30
     // with a 07:00 scan time and 3 hours, the day is late only after 10:30. A run already started by hand
     // (Run now) counts from its own start: switching the schedule on later gives it no extra time.
-    if (settings.enabledAt) {
-      const enabledAt = new Date(settings.enabledAt).getTime();
-      if (enabledAt >= Date.parse(`${nextDay(day)}T00:00:00+05:30`)) return;
-      const scanTime = stallDeadline(day, settings.timeIst, 0).getTime();
-      const started = run && run.total > 0 ? new Date(run.startedAt).getTime() : enabledAt;
-      if (now.getTime() < Math.max(scanTime, Math.min(enabledAt, started)) + hours * 3600 * 1000) return;
-    }
+    if (settings.enabledAt && new Date(settings.enabledAt).getTime() >= Date.parse(`${nextDay(day)}T00:00:00+05:30`)) return;
+    // A started scan has its full margin from its own start, never counted from before the scan time: moving the
+    // scan time earlier starts the day's scan at once, and its deadline must not have passed already (self-review
+    // #2). With no scan started, the margin counts from the scan time, or from the switch-on time if later.
+    const scanTime = stallDeadline(day, settings.timeIst, 0).getTime();
+    const from = run && run.total > 0 ? new Date(run.startedAt).getTime() : settings.enabledAt ? new Date(settings.enabledAt).getTime() : scanTime;
+    if (now.getTime() < Math.max(scanTime, from) + hours * 3600 * 1000) return;
     // Done or stopped (a newer scan took over) is not late. A run with no items counts as not started.
     if (run && run.total > 0 && run.status !== 'running') return;
     // Finished before its deadline and reopened after it, by Retry or a late second run: it was on time, so it is
