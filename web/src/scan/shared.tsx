@@ -35,7 +35,8 @@ export interface Cell {
 export interface ScanState {
   today: string;
   settings: { enabled: boolean; timeIst: string; strategies: Strategy[]; runs: number; updatedAt: string | null; updatedBy: string | null };
-  issues: { on: boolean; repo: string | null };
+  /** `offReason`: why the issue flow is off, in words (missing from an older server). */
+  issues: { on: boolean; repo: string | null; offReason?: string | null };
   lastRun: {
     scanId: string;
     status: 'running' | 'done' | 'stopped';

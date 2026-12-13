@@ -118,7 +118,7 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     return {
       today,
       settings: { enabled: settings.enabled, timeIst: settings.timeIst, strategies: settings.strategies, runs: settings.runs, updatedAt: settings.updatedAt, updatedBy: settings.updatedBy },
-      issues: { on: scan.issuesOn, repo: scan.issuesRepo },
+      issues: { on: scan.issuesOn, repo: scan.issuesRepo, offReason: scan.issuesOffReason },
       lastRun,
       retryable,
       results,
