@@ -10,7 +10,7 @@ import type { ReportStore } from '../report-store.js';
 import { runReport } from '../runner.js';
 import type { AggregatedReport, Strategy } from '../types.js';
 import { verdictWord } from '../verdict.js';
-import { DEFAULT_CHANGES, DROP_LABEL, type ChangesRepo, type IssueClient } from './github.js';
+import { DEFAULT_CHANGES, DROP_LABEL, GitHubError, type ChangesRepo, type IssueClient } from './github.js';
 import {
   BASELINE_DAYS,
   baselineOf,
@@ -389,7 +389,14 @@ export class DailyScan {
           await store.markAlertClosed(alert.scanId, now);
           log.info(`daily scan ${alert.scanId}: closed late-scan issue #${alert.issueNumber}`);
         } catch (error) {
-          log.warn(`daily scan ${alert.scanId}: could not close late-scan issue #${alert.issueNumber}: ${messageOf(error)}`);
+          // 410: the issue was deleted on GitHub, so there is nothing left to close: close the alert, or it is tried
+          // every 10 minutes for good. Not 404, which GitHub also answers to a token that lost access to the repo.
+          if (error instanceof GitHubError && error.status === 410) {
+            await store.markAlertClosed(alert.scanId, now);
+            log.info(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} was deleted on GitHub; alert closed`);
+          } else {
+            log.warn(`daily scan ${alert.scanId}: could not close late-scan issue #${alert.issueNumber}: ${messageOf(error)}`);
+          }
         }
       }
     }
