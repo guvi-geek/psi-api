@@ -371,6 +371,7 @@ describe('the start-up version fill (review 2 #3)', () => {
       // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
       openAlerts: async () => [],
       run: async () => null,
+      digest: async () => null,
       activeScanId: async () => null,
       // Paged by id: only items after the last one seen, and only those still unfilled.
       itemsWithoutVersion: async (_limit: number, after?: string) =>
@@ -421,6 +422,7 @@ describe('the start-up version fill (review 2 #3)', () => {
       // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
       openAlerts: async () => [],
       run: async () => null,
+      digest: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
         items.filter((item) => (!after || item._id > after) && !written.some(([id]) => id === item._id)),
@@ -478,6 +480,7 @@ describe('the start-up version fill (review 2 #3)', () => {
       // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
       openAlerts: async () => [],
       run: async () => null,
+      digest: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
         items.filter((item) => (!after || item._id > after) && !written.some(([id]) => id === item._id)),
@@ -556,6 +559,7 @@ describe('the start-up version fill (review 2 #3)', () => {
       // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
       openAlerts: async () => [],
       run: async () => null,
+      digest: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
       // A legacy issue: no version field on its baseline yet, and its baseline report is gone.
@@ -594,6 +598,7 @@ describe('the start-up version fill (review 2 #3)', () => {
       // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
       openAlerts: async () => [],
       run: async () => null,
+      digest: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
       issuesWithoutVersion: async () =>

@@ -31,9 +31,17 @@ export interface ScanDigest {
   monday: string;
   /** "2026-W51", for reading the record. */
   isoWeek: string;
-  /** `opening`: claimed, the GitHub issue not opened yet (or its open failed and the claim was given back). */
-  state: 'opening' | 'open' | 'closed';
+  /**
+   * `opening`: claimed, the issue not opened yet, or its open failed. The claim is kept either way; once it is older
+   * than the lease it is retaken, and the issue is looked for by title before another is opened. `skipped`: a past
+   * week whose open never succeeded and whose issue was not found on GitHub.
+   */
+  state: 'opening' | 'open' | 'closed' | 'skipped';
   claimedAt: Date;
+  /** The first claim's time: the digest's opening time when an earlier try's issue is found later (second review #3). */
+  firstClaimedAt?: Date | null;
+  /** When a tick or process took the close: a lease, so a failing close is tried every 10 minutes (second review #5). */
+  closingAt?: Date | null;
   issueNumber: number | null;
   issueUrl: string | null;
   openedAt: Date | null;
@@ -453,7 +461,7 @@ export class ScanStore {
         this.db,
         SCAN_COLLECTIONS.digests,
         { _id: digestId(monday) },
-        { monday, isoWeek: week, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
+        { monday, isoWeek: week, state: 'opening', claimedAt: now, firstClaimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
       );
       if (inserted.upsertedCount === 1) return 'new';
     } catch (error) {
@@ -471,6 +479,35 @@ export class ScanStore {
 
   async markDigestOpen(monday: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
     await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  }
+
+  /** Takes the close of an open digest for `leaseMs`: one caller only, and a close that fails waits for the lease. */
+  async claimDigestClose(monday: string, now: Date, leaseMs: number): Promise<boolean> {
+    const taken = await update<ScanDigest>(
+      this.db,
+      SCAN_COLLECTIONS.digests,
+      { _id: digestId(monday), state: 'open', $or: [{ closingAt: null }, { closingAt: { $lt: new Date(now.getTime() - leaseMs) } }] } as Filter<ScanDigest>,
+      { closingAt: now },
+    );
+    return taken.matchedCount === 1;
+  }
+
+  /**
+   * Digests of the weeks from `since` up to before `monday` still `opening`, whose claim is older than `leaseMs`: an
+   * open that failed late in its week.
+   */
+  staleOpeningDigests(since: string, monday: string, now: Date, leaseMs: number): Promise<ScanDigest[]> {
+    return find<ScanDigest>(
+      this.db,
+      SCAN_COLLECTIONS.digests,
+      { monday: { $gte: since, $lt: monday }, state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } } as Filter<ScanDigest>,
+      { sort: { monday: 1 } },
+    );
+  }
+
+  /** A past week whose digest never opened and was not found on GitHub. */
+  async markDigestSkipped(monday: string, now: Date): Promise<void> {
+    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { state: 'skipped', closedAt: now });
   }
 
   async markDigestClosed(monday: string, now: Date): Promise<void> {

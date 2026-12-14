@@ -42,7 +42,8 @@ export function isoWeek(monday: string): string {
  * ISO week starts that Monday, so it would hold only one of them (item 8 code review #3).
  */
 export function digestWeek(monday: string): string {
-  return isoWeek(addDays(monday, -(DIGEST_DAYS - 1)));
+  // isoWeek takes a Monday: the Monday before is in the same ISO week as the Tuesday (code review #1, second review).
+  return isoWeek(addDays(monday, -DIGEST_DAYS));
 }
 
 /** The scan days a digest opened on `monday` covers, and the 7 before them it compares with. */

@@ -362,10 +362,11 @@ export class DailyScan {
   }
 
   /**
-   * The weekly digest (item 8). Last week's digest issue closes as soon as this week's is open, and a failed
-   * close is tried again each tick. With the scan on, it opens this week's
-   * digest once Monday's scan is done, or once Monday's late-scan deadline has passed without it. A server down
-   * on Monday opens it when it is back, that week. A week the scan was switched on after Monday's scan time has none. One a week: the week's record is claimed before GitHub is called.
+   * The weekly digest (item 8). Last week's digest issue closes as soon as this week's is open; a failed close is tried
+   * again every 10 minutes. It opens this week's digest once Monday's scan is done, or once Monday's late-scan deadline
+   * has passed without it, with the scan on, or off for a week whose Monday was scanned. A server down on Monday
+   * opens it when it is back, that week. A week the scan was switched on after Monday's scan time, with no Monday scan,
+   * has none. One a week: the week's record is claimed before GitHub is called, and kept when an open fails.
    */
   private async checkDigest(now: Date, settings: Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies' | 'enabledAt'>): Promise<void> {
     const { store, issues, log } = this.options;
@@ -373,13 +374,16 @@ export class DailyScan {
     const monday = weekMonday(now);
     const scanTime = stallDeadline(monday, settings.timeIst, 0).getTime();
     if (now.getTime() < scanTime) return;
-    // Switched on after Monday's scan time: this week was not scanned from its start, so its first digest is
-    // next Monday's, not one opened at once over days the scan was off.
-    if (settings.enabledAt && new Date(settings.enabledAt).getTime() > scanTime) return;
     const run = await store.run(monday);
-    // Switched off: a week whose Monday was scanned still gets its digest, as it would have a moment before
-    // (item 8 code review #6); a week with no Monday scan has none.
-    if (!settings.enabled && !(run && run.total > 0)) return;
+    // A week whose Monday was scanned, or whose digest was already claimed, keeps its digest whatever the switch did
+    // since (code review #6; second review #2: off and on again moves enabledAt past Monday's scan time). The record
+    // is read only when the switch would otherwise stop it.
+    const switchedOnLate = Boolean(settings.enabledAt && new Date(settings.enabledAt).getTime() > scanTime);
+    const started =
+      (run !== null && run.total > 0) || ((switchedOnLate || !settings.enabled) && (await store.digest(monday)) !== null);
+    // Switched on after Monday's scan time with no Monday scan: its first digest is next Monday's, not one opened at
+    // once over days the scan was off. Switched off: a week with no Monday scan has no digest.
+    if (!started && (switchedOnLate || !settings.enabled)) return;
     // Finished, and settled (code review #3): no second run of Monday still waiting, and done for a while, as
     // a second run queued as it finished, or a Retry, reopens it at once.
     const finished =
@@ -416,8 +420,11 @@ export class DailyScan {
         return;
       }
       if (found) {
-        const record = () => store.markDigestOpen(monday, found.number, found.url, now);
-        await record().catch(() => record());
+        // Opened at the first claim at the latest, not now: next week's digest counts perf issues from this time, so a
+        // later time would leave the ones in between in neither digest (second review #3).
+        const openedAt = record?.firstClaimedAt ? new Date(record.firstClaimedAt) : now;
+        const save = () => store.markDigestOpen(monday, found.number, found.url, openedAt);
+        await save().catch(() => save());
         log.info(`daily scan: found weekly digest #${found.number} from an earlier try, and recorded it`);
         await this.closeOldDigests(issues, now);
         return;
@@ -448,22 +455,43 @@ export class DailyScan {
   }
 
   /**
-   * Once this week's digest is open, closes the open digests of earlier weeks (last week's, or one whose close
-   * failed). Until this week's opens, last week's stays open. A close that fails is tried again on the next tick.
+   * Settles earlier weeks' digests whose open failed late in their week (second review #4), then, once this week's
+   * digest is open, closes the open digests of earlier weeks. Until this week's opens, last week's stays open. A close
+   * that fails is tried again once its 10-minute lease ends (second review #5).
    */
   private async closeOldDigests(issues: IssueClient, now: Date): Promise<void> {
     const { store, log } = this.options;
-    const open = await store.openDigests();
     const monday = weekMonday(now);
+    // The last 5 weeks only: an older one is not looked for again on every tick.
+    for (const stale of await store.staleOpeningDigests(addDays(monday, -35), monday, now, ALERT_CLAIM_MS)) {
+      if (!(await store.claimDigest(stale.monday, stale.isoWeek, now, ALERT_CLAIM_MS))) continue;
+      let found: { number: number; url: string } | null = null;
+      try {
+        if (issues.findOpen) found = await issues.findOpen(digestTitle(stale.monday), new Date(Date.parse(`${stale.monday}T00:00:00+05:30`)));
+      } catch (error) {
+        log.warn(`daily scan: could not look for the weekly digest of ${stale.monday}: ${messageOf(error)}`);
+        continue;
+      }
+      if (found) {
+        // Recorded open, so the close below closes it with the other earlier weeks.
+        await store.markDigestOpen(stale.monday, found.number, found.url, stale.firstClaimedAt ? new Date(stale.firstClaimedAt) : now);
+        log.info(`daily scan: found the weekly digest #${found.number} of ${stale.monday} from an earlier try, and recorded it`);
+      } else {
+        await store.markDigestSkipped(stale.monday, now);
+        log.warn(`daily scan: the weekly digest of ${stale.monday} never opened; that week has none`);
+      }
+    }
+    const open = await store.openDigests();
     if (!open.some((digest) => digest.monday === monday)) return;
     for (const digest of open.filter((digest) => digest.monday < monday)) {
+      if (!(await store.claimDigestClose(digest.monday, now, ALERT_CLAIM_MS))) continue;
       try {
         await issues.close(digest.issueNumber!);
         await store.markDigestClosed(digest.monday, now);
         log.info(`daily scan: closed the weekly digest #${digest.issueNumber} of ${digest.monday}`);
       } catch (error) {
         // 410: gone on GitHub (deleted, or Issues turned off), so there is nothing to close: record it closed, or it is
-        // tried every minute for good (item 8 code review #5). Not 404, which a token that lost access also gets.
+        // tried for good (item 8 code review #5). Not 404, which a token that lost access also gets.
         if (error instanceof GitHubError && error.status === 410) {
           const close = () => store.markDigestClosed(digest.monday, now);
           try {

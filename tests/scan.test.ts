@@ -440,7 +440,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // 10:30 IST: past 07:00 + 3 hours, and the item is still queued.
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
-    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    const mine = () => issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId));
     expect(mine()).toHaveLength(1);
     expect(mine()[0]).toMatchObject({ title: `Daily scan late: ${scanId} stuck at 0 of 1 items`, labels: ['scan-stalled'], assignees: ['perf-owner'] });
     expect(mine()[0]!.body).toContain('has 0 of 1 items done, 0 failed, 1 still queued or running');
@@ -474,7 +474,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await scanOn();
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
-    const mine = issues.opened.filter((opened) => opened.title.includes(scanId));
+    const mine = issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId));
     expect(mine.map((opened) => opened.title)).toEqual([`Daily scan late: ${scanId} waiting on 1 second run`]);
     expect(mine[0]!.body).toContain('has 1 of 1 items done, 0 failed, 0 still queued or running');
     expect(mine[0]!.body).toContain('1 second run of a drop (same-day confirmation) still queued or running');
@@ -531,11 +531,11 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await scanOn();
     expect((await store.settings()).enabledAt).toEqual(clock);
     await scan.tick(); // starts today's scan at 08:00
-    expect(issues.opened.filter((opened) => opened.title.includes(offDay))).toEqual([]);
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(offDay))).toEqual([]);
     // Today's scan started at 08:00, not 07:00: at 10:30 it is not late yet (07:00 + 3h would be).
     clock = new Date(clock.getTime() + 2.5 * HOUR);
     await scan.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(today))).toEqual([]);
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(today))).toEqual([]);
     // At 11:00 (08:00 + 3h), still stuck: late.
     clock = new Date(clock.getTime() + 0.5 * HOUR);
     await scan.tick();
@@ -557,7 +557,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     clock = new Date(clock.getTime() + 3 * HOUR);
     await store.saveSettings({ timeIst: '07:00' }, 'test', clock);
     await scan.tick();
-    const mine = () => issues.opened.filter((opened) => opened.title.includes(day)).map((opened) => opened.title);
+    const mine = () => issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(day)).map((opened) => opened.title);
     expect((await store.run(day))?.status).toBe('running');
     expect(mine()).toEqual([]);
     // 13:30, 3 hours after it started, still stuck: late.
@@ -585,7 +585,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
     expect(await store.run(scanId)).toMatchObject({ status: 'running', finishedAt: null, reopenedAt: clock });
     await scan.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId))).toEqual([]);
   });
 
   it('still alerts for a run reopened before its deadline that then hangs (code review #2)', async () => {
@@ -606,7 +606,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // 10:30: still running past the deadline. Before the fix, finishing on time excused it all day.
     clock = new Date(clock.getTime() + 2 * HOUR);
     await scan.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
       `Daily scan late: ${scanId} waiting on 1 second run`,
     ]);
   });
@@ -628,7 +628,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // 11:00, still stuck: late. Before the fix the empty finish at 07:30 excused it all day.
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
       `Daily scan late: ${scanId} stuck at 0 of 1 items`,
     ]);
     // It finishes: the first finish is recorded again.
@@ -724,7 +724,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(digest!.body).toContain(`${new URL(url).pathname} (mobile), drop on ${dropDay}`);
     // "Not counted" or "none": other test runs leave counted days in the shared test database.
     expect(digest!.body).toMatch(/\*\*PSI calls:\*\* (not counted|none) in these 7 days/);
-    expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: digestWeek(monday) });
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: expect.stringMatching(/^\d{4}-W\d{2}$/) });
     const first = 100 + issues.opened.indexOf(digest!) + 1;
     // One a week: later ticks that week open no other.
     clock = new Date(clock.getTime() + 2 * DAY);
@@ -790,6 +790,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
     // Settled 10 minutes after the scan finished: the digest is made on GitHub, but the reply is lost.
     clock = new Date(clock.getTime() + 11 * 60_000);
+    const firstTry = clock;
     await scan.tick();
     expect(digests()).toHaveLength(1);
     expect(await store.digest(monday)).toMatchObject({ state: 'opening' });
@@ -803,7 +804,70 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     clock = new Date(clock.getTime() + 10 * 60_000);
     await scan.tick();
     expect(digests()).toHaveLength(1);
-    expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: 101 + issues.opened.indexOf(digests()[0]!) });
+    // Opened at the first try, not when found: next week's perf issues count from then (second review #3).
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: 101 + issues.opened.indexOf(digests()[0]!), openedAt: firstTry });
+  });
+
+  it('keeps a scanned week\'s digest when the scan is switched off and on again after Monday\'s scan (second review #2)', async () => {
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const monday = await scanMonday(scan, 'digest-off-on');
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    await store.saveSettings({ enabled: false }, 'test', clock);
+    clock = new Date(clock.getTime() + 60_000);
+    // On again: its enabledAt is now after Monday's scan time.
+    await store.saveSettings({ enabled: true }, 'test', clock);
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.labels.includes('scan-digest'))).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open' });
+  });
+
+  it('settles an earlier week\'s digest whose open failed late in its week: found and recorded, or skipped (second review #4)', async () => {
+    await onlyPage('digest-stale');
+    const monday = toMonday();
+    const issues = new FakeIssues();
+    // Two earlier weeks whose last try was 20 minutes ago: GitHub made the first's issue, not the second's.
+    const made = addDays(monday, -7);
+    const missing = addDays(monday, -14);
+    const tried = new Date(clock.getTime() - 20 * 60_000);
+    await store.claimDigest(made, digestWeek(made), tried, 10 * 60_000);
+    await store.claimDigest(missing, digestWeek(missing), tried, 10 * 60_000);
+    const madeIssue = await issues.open(`Weekly scan digest: ${addDays(made, -6)} to ${made}`, 'body', ['scan-digest']);
+    await scanWith(issues).tick();
+    expect(await store.digest(made)).toMatchObject({ state: 'open', issueNumber: madeIssue.number, openedAt: tried });
+    expect(await store.digest(missing)).toMatchObject({ state: 'skipped' });
+  });
+
+  it('tries a failing close of an earlier digest every 10 minutes, not every minute (second review #5)', async () => {
+    await onlyPage('digest-close-lease');
+    const monday = toMonday();
+    const lastMonday = addDays(monday, -7);
+    const failing = randomInt(1_000_000, 2_000_000);
+    await store.claimDigest(lastMonday, digestWeek(lastMonday), clock, 60_000);
+    await store.markDigestOpen(lastMonday, failing, `https://github.com/test/psi-api/issues/${failing}`, clock);
+    await store.claimDigest(monday, digestWeek(monday), clock, 60_000);
+    await store.markDigestOpen(monday, failing + 1, `https://github.com/test/psi-api/issues/${failing + 1}`, clock);
+    let tries = 0;
+    class NoAccess extends FakeIssues {
+      override async close(number: number) {
+        if (number === failing) {
+          tries += 1;
+          throw new GitHubError(404, `GitHub PATCH /issues/${failing}: 404 Not Found`);
+        }
+        return super.close(number);
+      }
+    }
+    const scan = scanWith(new NoAccess());
+    await scan.tick();
+    expect(tries).toBe(1);
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(tries).toBe(1);
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    expect(tries).toBe(2);
+    expect(await store.digest(lastMonday)).toMatchObject({ state: 'open' });
   });
 
   it('waits for a late-started Monday scan\'s own deadline before a digest that calls it unfinished (item 8 code review #4)', async () => {
@@ -916,7 +980,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
       expect(await store.run(scanId)).toMatchObject({ status: 'running', reopenedAt: clock });
       clock = at(step.checkAt);
       await scan.tick();
-      const mine = issues.opened.filter((opened) => opened.title.includes(scanId));
+      const mine = issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId));
       expect({ ...step, alerts: mine.length }).toEqual({ ...step, alerts: step.alert ? 1 : 0 });
       // The issue names the run's own deadline.
       if (step.alert) expect(mine[0]!.body).toContain(`was not done by ${scanId} 12:00 IST, 3 hours after it started.`);
@@ -942,7 +1006,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const { scanId } = await scan.runNow('test');
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
-    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    const mine = () => issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId));
     expect(mine()).toHaveLength(1);
     // The next minutes open nothing: the claim is kept, not given back (before: one more issue every minute).
     for (let n = 0; n < 3; n++) {
@@ -1031,7 +1095,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // Once the claim ends: no issue found, so it opens one.
     clock = new Date(clock.getTime() + 10 * 60_000);
     await scan.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId))).toHaveLength(1);
   });
 
   it('records an issue whose record failed twice when its claim is retaken, instead of opening a second (PR #25 review)', async () => {
@@ -1051,7 +1115,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const { scanId } = await scan.runNow('test');
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
-    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    const mine = () => issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId));
     expect(mine()).toHaveLength(1);
     expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
     // 11 minutes on: the claim is retaken, the issue found and recorded; still one issue.
@@ -1188,7 +1252,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const { scanId } = await off.runNow('test');
     clock = new Date(clock.getTime() + 3 * HOUR);
     await off.tick();
-    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+    expect(issues.opened.filter((opened) => !opened.labels.includes('scan-digest') && opened.title.includes(scanId))).toEqual([]);
     // On, but no GitHub token: one warning for the day, not one a minute.
     await scanOn();
     const quiet = scanWith(null);

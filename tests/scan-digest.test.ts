@@ -22,6 +22,10 @@ describe('the digest week', () => {
     // A digest opened on Monday 14 Dec covers 8 to 14 Dec: six of its days are in W50, not Monday's W51 (code review #3).
     expect(digestWeek('2026-12-14')).toBe('2026-W50');
     expect(digestWeek('2026-01-05')).toBe('2026-W01');
+    // 1 Jan 2027 is a Friday (second review #1): the digest of 29 Dec to 4 Jan is still 2026's week 53.
+    expect(digestWeek('2027-01-04')).toBe('2026-W53');
+    expect(digestWeek('2027-01-11')).toBe('2027-W01');
+    expect(digestWeek('2021-01-11')).toBe('2021-W01');
   });
 
   it('covers Tuesday to Monday, and the 7 days before for the change', () => {
