@@ -10,7 +10,7 @@ import type { ReportStore } from '../report-store.js';
 import { runReport } from '../runner.js';
 import type { AggregatedReport, Strategy } from '../types.js';
 import { verdictWord } from '../verdict.js';
-import { DEFAULT_CHANGES, DROP_LABEL, type ChangesRepo, type IssueClient } from './github.js';
+import { DEFAULT_CHANGES, DROP_LABEL, GitHubError, type ChangesRepo, type IssueClient } from './github.js';
 import {
   BASELINE_DAYS,
   baselineOf,
@@ -20,6 +20,7 @@ import {
   isRecovered,
   issueBody,
   issueTitle,
+  issueTitlePrefix,
   istDate,
   istTime,
   nextDay,
@@ -36,6 +37,7 @@ import {
   stallDue,
   stallEndComment,
   stallTitle,
+  stallTitlePrefix,
   scoreComparable,
   versionChangeComment,
   type ChangesWindow,
@@ -140,6 +142,10 @@ export class DailyScan {
   private stallLogged: string | null = null;
   /** The Monday whose due digest was logged as not opening (flow off), so it logs once a week. */
   private digestLogged: string | null = null;
+  /** The IST day the "alerts left open, flow off" line was logged, so it logs once a day. */
+  private openAlertsLogged: string | null = null;
+  /** A late-scan check or digest check still running (GitHub can be slow): a tick that finds one skips its own. */
+  private checking = false;
   private timer: NodeJS.Timeout | null = null;
   /**
    * The first version fill pass after start (see fillVersions), which record() waits for. Later
@@ -340,10 +346,19 @@ export class DailyScan {
       }
       await this.options.store.expireLeases(scanId, now, MAX_TRIES);
     }
-    // Caught here too: a GitHub or store error in the alert must not stop the worker's wake-up.
-    await this.checkStalled(now, settings).catch((error) => this.options.log.warn(`daily scan: late-scan check failed: ${messageOf(error)}`));
-    await this.checkDigest(now, settings).catch((error) => this.options.log.warn(`daily scan: weekly digest failed: ${messageOf(error)}`));
+    // The worker first: the late-scan check and the digest talk to GitHub, which must never delay the scan (PR #25
+    // review; item 8 code review #2).
     this.wake();
+    // One check at a time: the timer starts a tick each minute, also while the last one still waits on GitHub.
+    if (this.checking) return;
+    this.checking = true;
+    try {
+      // Caught here too: a GitHub or store error in the alert or the digest must not fail the tick.
+      await this.checkStalled(now, settings).catch((error) => this.options.log.warn(`daily scan: late-scan check failed: ${messageOf(error)}`));
+      await this.checkDigest(now, settings).catch((error) => this.options.log.warn(`daily scan: weekly digest failed: ${messageOf(error)}`));
+    } finally {
+      this.checking = false;
+    }
   }
 
   /**
@@ -465,14 +480,29 @@ export class DailyScan {
   private async checkStalled(now: Date, settings: { enabled: boolean; timeIst: string; enabledAt?: Date | null }): Promise<void> {
     const { store, issues, log } = this.options;
     const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
+    if (!issues && this.openAlertsLogged !== istDate(now)) {
+      // The flow is off, so nothing closes the alerts opened while it was on: say so once a day (PR #25 review),
+      // also with the scan switched off (item 5 code review #3). Looked up once a day, not every minute.
+      this.openAlertsLogged = istDate(now);
+      const open = await store.openAlerts();
+      if (open.length > 0) {
+        log.warn(`daily scan: ${open.length} late-scan issue(s) still open (${open.map((alert) => `#${alert.issueNumber}`).join(', ')}); the perf issue flow is off (${this.issuesOffReason}), so they do not close by themselves: close them by hand`);
+      }
+    }
     if (issues) {
       for (const alert of await store.openAlerts()) {
-        const run = await store.run(alert.scanId);
+        const found = await store.run(alert.scanId);
+        // A run with no items (made by older code while no page was on) is no scan, as the open check counts it: its
+        // empty finish must not close the alert as "finished: 0 done" (code review #1).
+        const run = found && found.total > 0 ? found : null;
         // Still running: leave it open. With no scan, leave it open until the day's window has ended (its
         // deadline plus a day, as stallDue checks it), not at midnight: the deadline can fall after midnight
         // (a late scan time), and a server back after an outage can open the alert early the next morning.
         if (run?.status === 'running') continue;
         if (!run && now.getTime() < stallDeadline(alert.scanId, settings.timeIst, hours).getTime() + 24 * 3600 * 1000) continue;
+        // One closer: another tick or process may be posting the comment right now (PR #25 review). A close that
+        // fails keeps the lease, so it is tried again once the lease ends, not every minute.
+        if (!(await store.claimAlertClose(alert.scanId, now, ALERT_CLAIM_MS))) continue;
         try {
           // Once: when the close fails, the next tick tries the close again without a second comment (code review #1).
           if (!alert.endCommentedAt) {
@@ -483,7 +513,22 @@ export class DailyScan {
           await store.markAlertClosed(alert.scanId, now);
           log.info(`daily scan ${alert.scanId}: closed late-scan issue #${alert.issueNumber}`);
         } catch (error) {
-          log.warn(`daily scan ${alert.scanId}: could not close late-scan issue #${alert.issueNumber}: ${messageOf(error)}`);
+          // 410: the issue is gone on GitHub (deleted, or Issues turned off for the repo), so there is nothing left to
+          // close: close the alert, or it is tried every 10 minutes for good. Not 404, which GitHub also answers to a
+          // token that lost access to the repo. GitHub's own reason goes in the log (code review #2).
+          if (error instanceof GitHubError && error.status === 410) {
+            // Tried twice, as the other records; a failure leaves the lease, so the next try is in 10 minutes and the
+            // rest of this check goes on (code review #1).
+            const close = () => store.markAlertClosed(alert.scanId, now);
+            try {
+              await close().catch(() => close());
+              log.info(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} is gone on GitHub (${messageOf(error)}); alert closed`);
+            } catch (closeError) {
+              log.warn(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} is gone on GitHub, but the alert could not be closed (${messageOf(closeError)}); tried again in 10 minutes`);
+            }
+          } else {
+            log.warn(`daily scan ${alert.scanId}: could not close late-scan issue #${alert.issueNumber}: ${messageOf(error)}`);
+          }
         }
       }
     }
@@ -496,13 +541,17 @@ export class DailyScan {
     // during starts its scan then, not at the scan time, so its margin counts from then: switched on at 07:30
     // with a 07:00 scan time and 3 hours, the day is late only after 10:30. A run already started by hand
     // (Run now) counts from its own start: switching the schedule on later gives it no extra time.
-    if (settings.enabledAt) {
-      const enabledAt = new Date(settings.enabledAt).getTime();
-      if (enabledAt >= Date.parse(`${nextDay(day)}T00:00:00+05:30`)) return;
-      const scanTime = stallDeadline(day, settings.timeIst, 0).getTime();
-      const started = run && run.total > 0 ? new Date(run.startedAt).getTime() : enabledAt;
-      if (now.getTime() < Math.max(scanTime, Math.min(enabledAt, started)) + hours * 3600 * 1000) return;
-    }
+    if (settings.enabledAt && new Date(settings.enabledAt).getTime() >= Date.parse(`${nextDay(day)}T00:00:00+05:30`)) return;
+    // A started scan has its full margin from its own start, never counted from before the scan time: moving the
+    // scan time earlier starts the day's scan at once, and its deadline must not have passed already (self-review
+    // #2). With no scan started, the margin counts from the scan time, or from the switch-on time if later.
+    const scanTime = stallDeadline(day, settings.timeIst, 0).getTime();
+    const startedAt = run && run.total > 0 ? new Date(run.startedAt).getTime() : null;
+    const switchedOnAt = settings.enabledAt ? new Date(settings.enabledAt).getTime() : null;
+    const from = startedAt ?? switchedOnAt ?? scanTime;
+    // The day's one deadline: the late check, the "finished on time" check and the issue all use it (PR #25 review).
+    const deadline = Math.max(scanTime, from) + hours * 3600 * 1000;
+    if (now.getTime() < deadline) return;
     // Done or stopped (a newer scan took over) is not late. A run with no items counts as not started.
     if (run && run.total > 0 && run.status !== 'running') return;
     // Finished before its deadline and reopened after it, by Retry or a late second run: it was on time, so it is
@@ -510,7 +559,6 @@ export class DailyScan {
     // that hangs still raises an alert. A run reopened by older code (no reopenedAt) counts as reopened late.
     // Deploy day only (code review #6): a run that finished before this code was deployed has no firstFinishedAt,
     // so a Retry of it after its deadline is judged as a running scan and can open one alert, closed when it finishes.
-    const deadline = stallDeadline(day, settings.timeIst, hours).getTime();
     if (
       run?.firstFinishedAt &&
       new Date(run.firstFinishedAt).getTime() <= deadline &&
@@ -526,7 +574,26 @@ export class DailyScan {
       }
       return;
     }
-    if (!(await store.claimAlert(day, now, ALERT_CLAIM_MS))) return;
+    const claim = await store.claimAlert(day, now, ALERT_CLAIM_MS);
+    if (!claim) return;
+    // Retaken: an earlier try may have opened the issue on GitHub but lost the reply, or failed to record it.
+    // Look for it before opening another (PR #25 review).
+    if (claim === 'retaken' && issues.findOpen) {
+      let found: { number: number; url: string } | null;
+      try {
+        found = await issues.findOpen(stallTitlePrefix(day), new Date(Date.parse(`${day}T00:00:00+05:30`)));
+      } catch (error) {
+        // Not known whether one exists: keep the claim, and look again once it ends.
+        log.warn(`daily scan ${day}: could not look for an earlier late-scan issue: ${messageOf(error)}`);
+        return;
+      }
+      if (found) {
+        const record = () => store.markAlertOpen(day, found.number, found.url, now);
+        await record().catch(() => record());
+        log.info(`daily scan ${day}: found late-scan issue #${found.number} from an earlier try, and recorded it`);
+        return;
+      }
+    }
     const progress = started ? await store.progress(day) : null;
     const state = {
       scanId: day,
@@ -545,24 +612,28 @@ export class DailyScan {
             }
           : null,
       oldestRunning: progress?.oldestRunning ? { ...progress.oldestRunning, startedAt: progress.oldestRunning.startedAt ?? null, leaseUntil: progress.oldestRunning.leaseUntil ?? null } : null,
+      ...(deadline > scanTime + hours * 3600 * 1000 ? { deadline: { at: new Date(deadline), from: startedAt !== null ? ('start' as const) : ('switchOn' as const) } } : {}),
     };
     let opened: { number: number; url: string; assigned?: boolean };
     try {
       opened = await issues.open(stallTitle(state), stallBody(state, this.options.publicUrl), [STALL_LABEL], issues.assignee ? [issues.assignee] : []);
     } catch (error) {
-      // Give the claim back: the next tick tries again.
-      await store.releaseAlert(day).catch(() => undefined);
-      log.warn(`daily scan ${day}: could not open the late-scan issue: ${messageOf(error)}`);
+      // The claim is kept, whatever the failure: a 5xx, no answer or a dropped connection may have made the issue,
+      // so no tick opens another, and once the claim ends the retaken claim looks for it first (PR #25 review). A
+      // refusal (a token without access, a rate limit) is tried again every 10 minutes too, not every minute
+      // (item 5 code review #2).
+      log.warn(`daily scan ${day}: could not open the late-scan issue: ${messageOf(error)}; looking for it before trying again in 10 minutes`);
       return;
     }
     if (opened.assigned === false) log.warn(`daily scan ${day}: late-scan issue #${opened.number} opened without its owner ${issues.assignee}`);
-    // The issue exists on GitHub now: record it, tried twice, so a lost record does not leave it open for good.
+    // The issue exists on GitHub now: record it, tried twice. If both fail, the claim stays and, once it ends, the
+    // retaken claim finds this issue on GitHub and records it, instead of opening a second one.
     const record = () => store.markAlertOpen(day, opened.number, opened.url, now);
     try {
       await record().catch(() => record());
       log.info(`daily scan ${day}: opened late-scan issue #${opened.number}`);
     } catch (error) {
-      log.warn(`daily scan ${day}: opened late-scan issue #${opened.number} but could not record it (${messageOf(error)}); close it by hand when the scan is done`);
+      log.warn(`daily scan ${day}: opened late-scan issue #${opened.number} but could not record it (${messageOf(error)}); it is looked up and recorded in 10 minutes`);
     }
   }
 
@@ -828,8 +899,16 @@ export class DailyScan {
     const changes = await this.changesWindow(item, issues.changes ?? DEFAULT_CHANGES);
     const assignees = issues.assignee ? [issues.assignee] : [];
     let opened: { number: number; url: string; assigned?: boolean };
+    // An open issue GitHub made for this page although its reply was lost (no answer in time, or a 5xx after the
+    // write): recorded, instead of a second one (item 5 code review #1). If the lookup fails, the issue opens as before.
+    const earlier = issues.findOpen
+      ? await issues.findOpen(issueTitlePrefix(item.url, item.strategy), new Date(this.now().getTime() - 30 * 24 * 3600 * 1000)).catch((error) => {
+          log.warn(`daily scan ${item.scanId}: could not look for an open issue for ${label}: ${messageOf(error)}`);
+          return null;
+        })
+      : null;
     try {
-      opened = await issues.open(
+      opened = earlier ?? await issues.open(
         issueTitle(item.url, item.strategy, baseline, today),
         issueBody({
           url: item.url,
@@ -874,7 +953,7 @@ export class DailyScan {
     try {
       // The issue exists on GitHub now: a lost record would let the next drop open a second one.
       await record().catch(() => record());
-      log.info(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label}`);
+      log.info(`daily scan ${item.scanId}: ${earlier ? 'found and recorded open' : 'opened'} issue #${opened.number} for ${label}`);
     } catch (error) {
       log.warn(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label} but could not record it (${messageOf(error)}); close any duplicate by hand`);
     }

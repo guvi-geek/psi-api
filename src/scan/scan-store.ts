@@ -50,7 +50,10 @@ const digestId = (monday: string) => `digest-${monday}`;
 export interface ScanAlert {
   _id: string;
   scanId: string;
-  /** `opening`: claimed, the GitHub issue not opened yet (or its open failed and the claim was given back). */
+  /**
+   * `opening`: claimed, the GitHub issue not opened yet, or its open failed. The claim is kept either way; once it is
+   * older than the lease, it is retaken, and the issue is looked for by title before another is opened.
+   */
   state: 'opening' | 'open' | 'closed';
   claimedAt: Date;
   issueNumber: number | null;
@@ -59,6 +62,8 @@ export interface ScanAlert {
   closedAt: Date | null;
   /** When the closing comment was posted. Set, the comment is not posted again when the close itself failed. */
   endCommentedAt?: Date | null;
+  /** When a tick or process took the close (comment, then close): a lease, so only one of them closes it. */
+  closingAt?: Date | null;
 }
 
 const alertId = (scanId: string) => `stall-${scanId}`;
@@ -404,11 +409,12 @@ export class ScanStore {
   }
 
   /**
-   * Claims the right to open the late-scan alert of a day. True for one caller only: the first to
+   * Claims the right to open the late-scan alert of a day. 'new' or 'retaken' for one caller only: the first to
    * insert the day's record, or a later one when the record is still `opening` and its claim is older
-   * than `leaseMs` (the holder crashed, or gave the claim back after a failed open).
+   * than `leaseMs` (the holder crashed, its open failed, or its record of the opened issue failed). 'retaken' tells
+   * the caller to look for an issue an earlier try may have opened before opening another.
    */
-  async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+  async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<'new' | 'retaken' | false> {
     try {
       const inserted = await atomicUpsert<ScanAlert>(
         this.db,
@@ -416,7 +422,7 @@ export class ScanStore {
         { _id: alertId(scanId) },
         { scanId, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
       );
-      if (inserted.upsertedCount === 1) return true;
+      if (inserted.upsertedCount === 1) return 'new';
     } catch (error) {
       // Two inserts at once: the other one won.
       if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
@@ -428,7 +434,8 @@ export class ScanStore {
       { _id: alertId(scanId), state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } },
       { claimedAt: now },
     );
-    return retaken.matchedCount === 1;
+    // Retaken: an earlier try may have opened the issue on GitHub without recording it.
+    return retaken.matchedCount === 1 ? 'retaken' : false;
   }
 
   /** The digest record of a week, or null before it is claimed. */
@@ -514,9 +521,22 @@ export class ScanStore {
     return { runs, items, opened, closed, open, alerts, calls, counted: before.length > 0 };
   }
 
-  /** Gives back a claim whose issue could not be opened, so the next tick tries again. */
-  async releaseAlert(scanId: string): Promise<void> {
-    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { claimedAt: new Date(0) });
+  /**
+   * Takes the close of an open alert (its comment, then the close) for `leaseMs`: true for one caller only, so two
+   * ticks or two processes never both post the closing comment. A close that fails is taken again once the lease ends.
+   */
+  async claimAlertClose(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+    const taken = await update<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      {
+        _id: alertId(scanId),
+        state: 'open',
+        $or: [{ closingAt: null }, { closingAt: { $lt: new Date(now.getTime() - leaseMs) } }],
+      } as Filter<ScanAlert>,
+      { closingAt: now },
+    );
+    return taken.matchedCount === 1;
   }
 
   async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
