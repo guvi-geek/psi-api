@@ -139,7 +139,7 @@ export function digestBody(data: DigestData, publicUrl: string): string {
   const thisWeek = latestResults(data.items, from, to);
   const lastWeek = latestResults(data.items, previousFrom, previousTo);
   const lines: string[] = [
-    `The daily scan from ${from} to ${to} (ISO week ${digestWeek(data.monday)}, to its Monday). Each page counts once per strategy, by its latest result in these 7 days; the change is against the 7 days before (${previousFrom} to ${previousTo}).`,
+    `The daily scan from ${from} to ${to} (mostly ISO week ${digestWeek(data.monday)}: Tuesday to the following Monday). Each page counts once per strategy, by its latest result in these 7 days; the change is against the 7 days before (${previousFrom} to ${previousTo}).`,
     '',
   ];
 

@@ -28,7 +28,7 @@ export interface IssueClient {
    * The open issue, updated since `since`, whose title starts with `titlePrefix` (the lowest number if several).
    * Finds an issue GitHub made although its reply was lost. Optional: test clients may leave it out.
    */
-  findOpen?(titlePrefix: string, since: Date): Promise<{ number: number; url: string } | null>;
+  findOpen?(titlePrefix: string, since: Date, label?: string): Promise<{ number: number; url: string } | null>;
 }
 
 export const DEFAULT_ISSUES_REPO = 'guvi-geek/psi-api';
@@ -187,9 +187,14 @@ export class GitHubIssues implements IssueClient {
     await this.call('PATCH', `/issues/${number}`, { state: 'closed' });
   }
 
-  async findOpen(titlePrefix: string, since: Date) {
+  /**
+   * The first 100 open issues updated since `since`, newest first. With `label`, only issues carrying it, so a lookup
+   * over weeks is not crowded out by other issues (item 8 third review #1).
+   */
+  async findOpen(titlePrefix: string, since: Date, label?: string) {
     type Listed = { number: number; html_url: string; title: string; pull_request?: unknown };
-    const query = `?state=open&since=${encodeURIComponent(since.toISOString())}&per_page=100`;
+    const labels = label ? `&labels=${encodeURIComponent(label)}` : '';
+    const query = `?state=open&since=${encodeURIComponent(since.toISOString())}&per_page=100${labels}`;
     const issues = await this.call<Listed[]>('GET', `/issues${query}`, undefined);
     // The list holds pull requests too; the title, not a label, so an issue opened without its label is found.
     const found = issues.filter((issue) => !issue.pull_request && issue.title.startsWith(titlePrefix)).sort((a, b) => a.number - b.number)[0];

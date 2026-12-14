@@ -949,6 +949,9 @@ describe('the GitHub client', () => {
     expect(await client.findOpen('Daily scan late: 2026-12-10 ', new Date('2026-12-09T18:30:00Z'))).toEqual({ number: 11, url: 'https://github.com/a/b/issues/11' });
     expect(asked).toBe('https://api.github.com/repos/a/b/issues?state=open&since=2026-12-09T18%3A30%3A00.000Z&per_page=100');
     expect(await client.findOpen('Daily scan late: 2026-12-11 ', new Date())).toBeNull();
+    // With a label, only issues carrying it are listed (item 8 third review #1).
+    await client.findOpen('Weekly scan digest: ', new Date('2026-12-09T18:30:00Z'), 'scan-digest');
+    expect(asked).toBe('https://api.github.com/repos/a/b/issues?state=open&since=2026-12-09T18%3A30%3A00.000Z&per_page=100&labels=scan-digest');
   });
 
   it('gives up on a GitHub call with no answer, with an error that is not a refusal (PR #25 review)', async () => {

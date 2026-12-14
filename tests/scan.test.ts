@@ -57,10 +57,11 @@ class FakeIssues implements IssueClient {
     if (number <= 100 + this.opened.length) this.closedOwn.add(number);
   }
   /** As GitHub's list: an open issue made by this client whose title starts with the prefix, lowest number first. */
-  async findOpen(titlePrefix: string) {
+  async findOpen(titlePrefix: string, _since?: Date, label?: string) {
     for (const [index, issue] of this.opened.entries()) {
       const number = 101 + index;
       if (!issue.title.startsWith(titlePrefix) || this.closedOwn.has(number)) continue;
+      if (label && !issue.labels.includes(label)) continue;
       const state = (this as { state?: (n: number) => Promise<'open' | 'closed'> }).state;
       if (state && (await state.call(this, number)) === 'closed') continue;
       return { number, url: `https://github.com/test/psi-api/issues/${number}` };
@@ -837,6 +838,28 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await scanWith(issues).tick();
     expect(await store.digest(made)).toMatchObject({ state: 'open', issueNumber: madeIssue.number, openedAt: tried });
     expect(await store.digest(missing)).toMatchObject({ state: 'skipped' });
+  });
+
+  it('leaves an earlier week\'s digest opening when its lookup fails, and still opens this week\'s (third review #2, #5)', async () => {
+    const lookups: string[] = [];
+    class LookupDown extends FakeIssues {
+      override async findOpen(titlePrefix: string, since?: Date, label?: string) {
+        lookups.push(titlePrefix);
+        if (titlePrefix.endsWith(` to ${old}`)) throw new Error('GitHub GET /issues: no answer in 30 s');
+        return super.findOpen(titlePrefix, since, label);
+      }
+    }
+    const issues = new LookupDown();
+    const scan = scanWith(issues);
+    const monday = await scanMonday(scan, 'digest-stale-down');
+    const old = addDays(monday, -7);
+    await store.claimDigest(old, digestWeek(old), new Date(clock.getTime() - 20 * 60_000), 10 * 60_000);
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(lookups.some((title) => title.endsWith(` to ${old}`))).toBe(true);
+    expect(await store.digest(old)).toMatchObject({ state: 'opening' });
+    expect(issues.opened.filter((opened) => opened.labels.includes('scan-digest'))).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open' });
   });
 
   it('tries a failing close of an earlier digest every 10 minutes, not every minute (second review #5)', async () => {

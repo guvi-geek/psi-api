@@ -414,7 +414,7 @@ export class DailyScan {
     if (claim === 'retaken' && issues.findOpen) {
       let found: { number: number; url: string } | null;
       try {
-        found = await issues.findOpen(digestTitle(monday), new Date(scanTime));
+        found = await issues.findOpen(digestTitle(monday), new Date(scanTime), DIGEST_LABEL);
       } catch (error) {
         log.warn(`daily scan: could not look for an earlier weekly digest for ${monday}: ${messageOf(error)}`);
         return;
@@ -463,21 +463,32 @@ export class DailyScan {
     const { store, log } = this.options;
     const monday = weekMonday(now);
     // The last 5 weeks only: an older one is not looked for again on every tick.
-    for (const stale of await store.staleOpeningDigests(addDays(monday, -35), monday, now, ALERT_CLAIM_MS)) {
+    // Without a lookup, an earlier week cannot be told apart from one GitHub made: it is left `opening` (third review #1).
+    const staleWeeks = issues.findOpen ? await store.staleOpeningDigests(addDays(monday, -35), monday, now, ALERT_CLAIM_MS) : [];
+    for (const stale of staleWeeks) {
       if (!(await store.claimDigest(stale.monday, stale.isoWeek, now, ALERT_CLAIM_MS))) continue;
-      let found: { number: number; url: string } | null = null;
+      let found: { number: number; url: string } | null;
       try {
-        if (issues.findOpen) found = await issues.findOpen(digestTitle(stale.monday), new Date(Date.parse(`${stale.monday}T00:00:00+05:30`)));
+        // By its label too: over a window of weeks, other open issues could push it off the one page read (third review #1).
+        found = await issues.findOpen!(digestTitle(stale.monday), new Date(Date.parse(`${stale.monday}T00:00:00+05:30`)), DIGEST_LABEL);
       } catch (error) {
         log.warn(`daily scan: could not look for the weekly digest of ${stale.monday}: ${messageOf(error)}`);
         continue;
       }
+      // Tried twice, and a failure only logged: this week's digest still runs on this tick (third review #2).
+      const settle = found
+        ? () => store.markDigestOpen(stale.monday, found.number, found.url, stale.firstClaimedAt ? new Date(stale.firstClaimedAt) : now)
+        : () => store.markDigestSkipped(stale.monday, now);
+      try {
+        await settle().catch(() => settle());
+      } catch (error) {
+        log.warn(`daily scan: could not record the weekly digest of ${stale.monday} (${messageOf(error)}); tried again in 10 minutes`);
+        continue;
+      }
       if (found) {
         // Recorded open, so the close below closes it with the other earlier weeks.
-        await store.markDigestOpen(stale.monday, found.number, found.url, stale.firstClaimedAt ? new Date(stale.firstClaimedAt) : now);
         log.info(`daily scan: found the weekly digest #${found.number} of ${stale.monday} from an earlier try, and recorded it`);
       } else {
-        await store.markDigestSkipped(stale.monday, now);
         log.warn(`daily scan: the weekly digest of ${stale.monday} never opened; that week has none`);
       }
     }
