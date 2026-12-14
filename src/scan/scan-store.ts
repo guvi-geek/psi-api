@@ -27,7 +27,10 @@ export const SCAN_COLLECTIONS = {
 export interface ScanAlert {
   _id: string;
   scanId: string;
-  /** `opening`: claimed, the GitHub issue not opened yet (or its open failed and the claim was given back). */
+  /**
+   * `opening`: claimed, the GitHub issue not opened yet, or its open failed. The claim is kept either way; once it is
+   * older than the lease, it is retaken, and the issue is looked for by title before another is opened.
+   */
   state: 'opening' | 'open' | 'closed';
   claimedAt: Date;
   issueNumber: number | null;
@@ -399,9 +402,10 @@ export class ScanStore {
   }
 
   /**
-   * Claims the right to open the late-scan alert of a day. True for one caller only: the first to
+   * Claims the right to open the late-scan alert of a day. 'new' or 'retaken' for one caller only: the first to
    * insert the day's record, or a later one when the record is still `opening` and its claim is older
-   * than `leaseMs` (the holder crashed, or gave the claim back after a failed open).
+   * than `leaseMs` (the holder crashed, its open failed, or its record of the opened issue failed). 'retaken' tells
+   * the caller to look for an issue an earlier try may have opened before opening another.
    */
   async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<'new' | 'retaken' | false> {
     try {
