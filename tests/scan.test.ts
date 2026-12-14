@@ -18,7 +18,7 @@ import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
 import { GitHubError, type IssueClient } from '../src/scan/github.js';
 import { istDate, istTime, nextDay, type ItemMetrics } from '../src/scan/rules.js';
-import { addDays, isoWeek, weekMonday } from '../src/scan/digest.js';
+import { addDays, digestWeek, weekMonday } from '../src/scan/digest.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -724,7 +724,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(digest!.body).toContain(`${new URL(url).pathname} (mobile), drop on ${dropDay}`);
     // "Not counted" or "none": other test runs leave counted days in the shared test database.
     expect(digest!.body).toMatch(/\*\*PSI calls:\*\* (not counted|none) in these 7 days/);
-    expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: isoWeek(monday) });
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', isoWeek: digestWeek(monday) });
     const first = 100 + issues.opened.indexOf(digest!) + 1;
     // One a week: later ticks that week open no other.
     clock = new Date(clock.getTime() + 2 * DAY);
@@ -761,6 +761,106 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(due()).toHaveLength(1);
     expect(due()[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set), so no digest opens');
     expect(await store.digest(monday)).toBeNull();
+  });
+
+  /** Monday's scan, run and finished at the test clock's time (07:30 IST), with the scan on since the day before. */
+  const scanMonday = async (scan: DailyScan, name: string) => {
+    await onlyPage(name);
+    const monday = toMonday();
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', new Date(clock.getTime() - DAY));
+    const { scanId } = await scan.runNow('test');
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `digest-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    return monday;
+  };
+
+  it('records a digest GitHub made although its reply was lost, instead of opening a second (item 8 code review #1)', async () => {
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (labels.includes('scan-digest') && lose-- > 0) throw new Error('GitHub POST /issues: 502 Bad Gateway');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    const scan = scanWith(issues);
+    const monday = await scanMonday(scan, 'digest-lost-reply');
+    const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    // Settled 10 minutes after the scan finished: the digest is made on GitHub, but the reply is lost.
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(digests()).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'opening' });
+    // The claim is kept: the next minutes open no second digest.
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(digests()).toHaveLength(1);
+    // Once the claim ends, the digest GitHub made is found by its title and recorded.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    expect(digests()).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: 101 + issues.opened.indexOf(digests()[0]!) });
+  });
+
+  it('waits for a late-started Monday scan\'s own deadline before a digest that calls it unfinished (item 8 code review #4)', async () => {
+    await onlyPage('digest-late-start');
+    const monday = toMonday();
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', new Date(clock.getTime() - DAY));
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    // The server is back at 09:00: Monday's scan starts then, 2 hours after its scan time, and hangs.
+    clock = new Date(clock.getTime() + 1.5 * HOUR);
+    await scan.tick();
+    expect(await store.run(monday)).toMatchObject({ status: 'running' });
+    // 10:01: past the scan time's deadline, but the scan's own (12:00) is ahead: no digest yet.
+    clock = new Date(clock.getTime() + 61 * 60_000);
+    await scan.tick();
+    expect(digests()).toEqual([]);
+    // 12:01: its own deadline has passed, so the digest opens and names Monday as not finished.
+    clock = new Date(clock.getTime() + 2 * HOUR);
+    await scan.tick();
+    expect(digests()).toHaveLength(1);
+    expect(digests()[0]!.body).toContain(`${monday} (not finished)`);
+  });
+
+  it('records a last week\'s digest gone on GitHub (410) as closed, instead of trying it every minute (item 8 code review #5)', async () => {
+    await onlyPage('digest-gone');
+    const monday = toMonday();
+    const lastMonday = addDays(monday, -7);
+    const gone = randomInt(1_000_000, 2_000_000);
+    await store.claimDigest(lastMonday, digestWeek(lastMonday), clock, 60_000);
+    await store.markDigestOpen(lastMonday, gone, `https://github.com/test/psi-api/issues/${gone}`, clock);
+    await store.claimDigest(monday, digestWeek(monday), clock, 60_000);
+    await store.markDigestOpen(monday, gone + 1, `https://github.com/test/psi-api/issues/${gone + 1}`, clock);
+    class Gone extends FakeIssues {
+      override async close(number: number) {
+        if (number === gone) throw new GitHubError(410, `GitHub PATCH /issues/${gone}: 410 This issue was deleted`);
+        return super.close(number);
+      }
+    }
+    const issues = new Gone();
+    await scanWith(issues).tick();
+    expect(await store.digest(lastMonday)).toMatchObject({ state: 'closed' });
+    expect(await store.digest(monday)).toMatchObject({ state: 'open' });
+    expect(logs).toContain(`daily scan: weekly digest #${gone} of ${lastMonday} is gone on GitHub (GitHub PATCH /issues/${gone}: 410 This issue was deleted); recorded closed`);
+  });
+
+  it('still opens the digest of a scanned week when the scan is switched off before it opens (item 8 code review #6)', async () => {
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const monday = await scanMonday(scan, 'digest-switched-off');
+    // Switched off a few minutes after Monday's scan finished, before the digest settles.
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    await store.saveSettings({ enabled: false }, 'test', clock);
+    clock = new Date(clock.getTime() + 6 * 60_000);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.labels.includes('scan-digest'))).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open' });
   });
 
   it('opens no digest for a week the scan was switched on after Monday\'s scan time (item 8)', async () => {

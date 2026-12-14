@@ -443,8 +443,11 @@ export class ScanStore {
     return findOne<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday) });
   }
 
-  /** Claims the right to open a week's digest: as claimAlert, for the week's record. */
-  async claimDigest(monday: string, week: string, now: Date, leaseMs: number): Promise<boolean> {
+  /**
+   * Claims the right to open a week's digest: as claimAlert, for the week's record. 'retaken': an earlier try may have
+   * opened the issue on GitHub without recording it, so the caller looks for it first (item 8 code review #1).
+   */
+  async claimDigest(monday: string, week: string, now: Date, leaseMs: number): Promise<'new' | 'retaken' | false> {
     try {
       const inserted = await atomicUpsert<ScanDigest>(
         this.db,
@@ -452,7 +455,7 @@ export class ScanStore {
         { _id: digestId(monday) },
         { monday, isoWeek: week, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
       );
-      if (inserted.upsertedCount === 1) return true;
+      if (inserted.upsertedCount === 1) return 'new';
     } catch (error) {
       if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
       return false;
@@ -463,11 +466,7 @@ export class ScanStore {
       { _id: digestId(monday), state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } },
       { claimedAt: now },
     );
-    return retaken.matchedCount === 1;
-  }
-
-  async releaseDigest(monday: string): Promise<void> {
-    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { claimedAt: new Date(0) });
+    return retaken.matchedCount === 1 ? 'retaken' : false;
   }
 
   async markDigestOpen(monday: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {

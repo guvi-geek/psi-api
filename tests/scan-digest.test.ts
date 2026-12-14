@@ -1,6 +1,6 @@
 /** Item 8: the weekly digest's week and text. Pure: no database. */
 import { describe, expect, it } from 'vitest';
-import { addDays, digestBody, digestDays, digestTitle, isoWeek, weekMonday, type DigestData } from '../src/scan/digest.js';
+import { addDays, digestBody, digestDays, digestTitle, digestWeek, isoWeek, weekMonday, type DigestData } from '../src/scan/digest.js';
 
 const at = (iso: string) => new Date(iso);
 
@@ -19,6 +19,9 @@ describe('the digest week', () => {
     expect(isoWeek('2024-12-30')).toBe('2025-W01');
     expect(isoWeek('2020-12-28')).toBe('2020-W53');
     expect(isoWeek('2026-01-05')).toBe('2026-W02');
+    // A digest opened on Monday 14 Dec covers 8 to 14 Dec: six of its days are in W50, not Monday's W51 (code review #3).
+    expect(digestWeek('2026-12-14')).toBe('2026-W50');
+    expect(digestWeek('2026-01-05')).toBe('2026-W01');
   });
 
   it('covers Tuesday to Monday, and the 7 days before for the change', () => {

@@ -44,7 +44,7 @@ import {
   type ItemMetrics,
 } from './rules.js';
 import type { PageGroup, ScanItem, ScanRun, ScanSettings, ScanStore } from './scan-store.js';
-import { addDays, DIGEST_LABEL, DIGEST_SETTLE_MS, digestBody, digestDays, digestTitle, isoWeek, weekMonday, type DigestIssue } from './digest.js';
+import { addDays, DIGEST_LABEL, DIGEST_SETTLE_MS, digestBody, digestDays, digestTitle, digestWeek, weekMonday, type DigestIssue } from './digest.js';
 import { DEFAULT_PSI_DAILY_QUOTA } from '../psi-calls.js';
 
 export const TICK_MS = 60 * 1000;
@@ -370,7 +370,6 @@ export class DailyScan {
   private async checkDigest(now: Date, settings: Pick<ScanSettings, 'enabled' | 'timeIst' | 'strategies' | 'enabledAt'>): Promise<void> {
     const { store, issues, log } = this.options;
     if (issues) await this.closeOldDigests(issues, now);
-    if (!settings.enabled) return;
     const monday = weekMonday(now);
     const scanTime = stallDeadline(monday, settings.timeIst, 0).getTime();
     if (now.getTime() < scanTime) return;
@@ -378,6 +377,9 @@ export class DailyScan {
     // next Monday's, not one opened at once over days the scan was off.
     if (settings.enabledAt && new Date(settings.enabledAt).getTime() > scanTime) return;
     const run = await store.run(monday);
+    // Switched off: a week whose Monday was scanned still gets its digest, as it would have a moment before
+    // (item 8 code review #6); a week with no Monday scan has none.
+    if (!settings.enabled && !(run && run.total > 0)) return;
     // Finished, and settled (code review #3): no second run of Monday still waiting, and done for a while, as
     // a second run queued as it finished, or a Retry, reopens it at once.
     const finished =
@@ -387,8 +389,11 @@ export class DailyScan {
       run.finishedAt !== null &&
       now.getTime() >= new Date(run.finishedAt).getTime() + DIGEST_SETTLE_MS &&
       (await store.progress(monday)).secondRuns === 0;
+    // Not finished: wait for Monday's late-scan deadline, the same one the late-scan alert uses, from the scan's own
+    // start when that is later than its scan time (item 8 code review #4).
     const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
-    if (!finished && now.getTime() < stallDeadline(monday, settings.timeIst, hours).getTime()) return;
+    const startedAt = run && run.total > 0 ? new Date(run.startedAt).getTime() : scanTime;
+    if (!finished && now.getTime() < Math.max(scanTime, startedAt) + hours * 3600 * 1000) return;
     const record = await store.digest(monday);
     if (record && record.state !== 'opening') return;
     if (!issues) {
@@ -398,14 +403,34 @@ export class DailyScan {
       }
       return;
     }
-    if (!(await store.claimDigest(monday, isoWeek(monday), now, ALERT_CLAIM_MS))) return;
+    const claim = await store.claimDigest(monday, digestWeek(monday), now, ALERT_CLAIM_MS);
+    if (!claim) return;
+    // Retaken: an earlier try may have opened the digest on GitHub but lost the reply, or failed to record it. Look for
+    // it by its title before opening another (item 8 code review #1, as the late-scan alert does).
+    if (claim === 'retaken' && issues.findOpen) {
+      let found: { number: number; url: string } | null;
+      try {
+        found = await issues.findOpen(digestTitle(monday), new Date(scanTime));
+      } catch (error) {
+        log.warn(`daily scan: could not look for an earlier weekly digest for ${monday}: ${messageOf(error)}`);
+        return;
+      }
+      if (found) {
+        const record = () => store.markDigestOpen(monday, found.number, found.url, now);
+        await record().catch(() => record());
+        log.info(`daily scan: found weekly digest #${found.number} from an earlier try, and recorded it`);
+        await this.closeOldDigests(issues, now);
+        return;
+      }
+    }
     let opened: { number: number; url: string; assigned?: boolean };
     try {
       const body = digestBody(await this.digestData(monday, now, settings), this.options.publicUrl);
       opened = await issues.open(digestTitle(monday), body, [DIGEST_LABEL], issues.assignee ? [issues.assignee] : []);
     } catch (error) {
-      await store.releaseDigest(monday).catch(() => undefined);
-      log.warn(`daily scan: could not open the weekly digest for ${monday}: ${messageOf(error)}`);
+      // The claim is kept, whatever the failure: GitHub may have made the issue. Once the claim ends, the retaken
+      // claim looks for it first (item 8 code review #1).
+      log.warn(`daily scan: could not open the weekly digest for ${monday}: ${messageOf(error)}; looking for it before trying again in 10 minutes`);
       return;
     }
     if (opened.assigned === false) log.warn(`daily scan: weekly digest #${opened.number} opened without its owner ${issues.assignee}`);
@@ -415,7 +440,7 @@ export class DailyScan {
       await save().catch(() => save());
       log.info(`daily scan: opened weekly digest #${opened.number} for ${digestDays(monday).from} to ${monday}`);
     } catch (error) {
-      log.warn(`daily scan: opened weekly digest #${opened.number} but could not record it (${messageOf(error)}); close last week's by hand`);
+      log.warn(`daily scan: opened weekly digest #${opened.number} but could not record it (${messageOf(error)}); it is looked up and recorded in 10 minutes`);
       return;
     }
     // Last week's closes now that this one is open.
@@ -437,7 +462,19 @@ export class DailyScan {
         await store.markDigestClosed(digest.monday, now);
         log.info(`daily scan: closed the weekly digest #${digest.issueNumber} of ${digest.monday}`);
       } catch (error) {
-        log.warn(`daily scan: could not close the weekly digest #${digest.issueNumber} of ${digest.monday}: ${messageOf(error)}`);
+        // 410: gone on GitHub (deleted, or Issues turned off), so there is nothing to close: record it closed, or it is
+        // tried every minute for good (item 8 code review #5). Not 404, which a token that lost access also gets.
+        if (error instanceof GitHubError && error.status === 410) {
+          const close = () => store.markDigestClosed(digest.monday, now);
+          try {
+            await close().catch(() => close());
+            log.info(`daily scan: weekly digest #${digest.issueNumber} of ${digest.monday} is gone on GitHub (${messageOf(error)}); recorded closed`);
+          } catch (closeError) {
+            log.warn(`daily scan: weekly digest #${digest.issueNumber} of ${digest.monday} is gone on GitHub, but could not be recorded closed (${messageOf(closeError)})`);
+          }
+        } else {
+          log.warn(`daily scan: could not close the weekly digest #${digest.issueNumber} of ${digest.monday}: ${messageOf(error)}`);
+        }
       }
     }
   }

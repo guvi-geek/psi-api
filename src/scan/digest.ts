@@ -37,6 +37,14 @@ export function isoWeek(monday: string): string {
   return `${year}-W${String(Math.floor((dayOfYear - 1) / 7) + 1).padStart(2, '0')}`;
 }
 
+/**
+ * The ISO week a digest opened on `monday` covers: its Tuesday's, the week six of its seven days fall in. Monday's own
+ * ISO week starts that Monday, so it would hold only one of them (item 8 code review #3).
+ */
+export function digestWeek(monday: string): string {
+  return isoWeek(addDays(monday, -(DIGEST_DAYS - 1)));
+}
+
 /** The scan days a digest opened on `monday` covers, and the 7 before them it compares with. */
 export function digestDays(monday: string): { from: string; to: string; previousFrom: string; previousTo: string } {
   return {
@@ -130,7 +138,7 @@ export function digestBody(data: DigestData, publicUrl: string): string {
   const thisWeek = latestResults(data.items, from, to);
   const lastWeek = latestResults(data.items, previousFrom, previousTo);
   const lines: string[] = [
-    `The daily scan from ${from} to ${to} (ISO week ${isoWeek(data.monday)}). Each page counts once per strategy, by its latest result in these 7 days; the change is against the 7 days before (${previousFrom} to ${previousTo}).`,
+    `The daily scan from ${from} to ${to} (ISO week ${digestWeek(data.monday)}, to its Monday). Each page counts once per strategy, by its latest result in these 7 days; the change is against the 7 days before (${previousFrom} to ${previousTo}).`,
     '',
   ];
 
