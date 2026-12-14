@@ -743,6 +743,36 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(logs).toContain(`daily scan ${scanId}: found late-scan issue #${number} from an earlier try, and recorded it`);
   });
 
+  it('closes the alert of an issue deleted on GitHub (410), instead of trying it every 10 minutes for good', async () => {
+    await onlyPage('deleted-issue');
+    await scanOn();
+    const own = randomInt(1_000_000, 2_000_000);
+    class Deleted extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        await super.open(title, body, labels, assignees);
+        return { number: own, url: `https://github.com/test/psi-api/issues/${own}` };
+      }
+      override async comment(number: number, body: string) {
+        if (number === own) throw new GitHubError(410, `GitHub POST /issues/${own}/comments: 410 This issue was deleted`);
+        return super.comment(number, body);
+      }
+    }
+    const issues = new Deleted();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(scanId);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+    expect(issues.closed).not.toContain(own);
+    expect(logs).toContain(`daily scan ${scanId}: late-scan issue #${own} was deleted on GitHub; alert closed`);
+  });
+
   it('keeps the claim when GitHub refuses the issue too, and tries again after 10 minutes, not every minute (item 5 code review #2)', async () => {
     await onlyPage('refused');
     await scanOn();
