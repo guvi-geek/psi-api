@@ -80,7 +80,7 @@ describe('the daily PSI call count in /health and the measurements', () => {
         counted += 1;
         throw new Error('the count could not be saved');
       },
-      todayOrNull: async () => counted,
+      today: () => counted,
     } as unknown as PsiCallCounter;
     const app = buildServer({ store: new FileStore(), fetchImpl, sleepImpl: async () => {}, psiCalls, psiDailyQuota: 40_000 });
     const measured = await app.inject({ method: 'POST', url: '/report', payload: { url: 'https://www.guvi.in/zen-class/', runs: 3, save: false } });
@@ -118,11 +118,16 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     // The first requests of a day from two processes at once: both upserts land, none lost.
     await Promise.all([one.add(clock), two.add(clock), one.add(clock), two.add(clock)]);
     expect(await two.calls()).toBe(4);
-    expect(await one.todayOrNull()).toBe(4);
+    // /health's copy: none until read (the first call starts the read), then the stored count (code review #2).
+    expect(one.today()).toBeNull();
+    await one.refresh();
+    expect(one.today()).toBe(4);
     // 23:59 India time is still the same day; 00:00 is the next.
     const lastMinute = new Date(Date.parse(`${clock.toISOString().slice(0, 10)}T23:59:00+05:30`));
     await one.add(lastMinute);
     expect(await one.calls(lastMinute)).toBe(5);
+    // This process's own call shows in the copy at once, without a read.
+    expect(one.today()).toBe(5);
     // The day's updatedAt is its latest counted request, even when an older one lands last (code review #7).
     await one.add(new Date(lastMinute.getTime() - 3_600_000));
     expect(await one.calls(lastMinute)).toBe(6);
@@ -130,8 +135,19 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     expect(day?.updatedAt).toEqual(lastMinute);
     clock = new Date(lastMinute.getTime() + 60_000);
     expect(await one.calls()).toBe(0);
+    // A new India day: yesterday's copy is not today's count; it is read again.
+    expect(one.today()).toBeNull();
+    await one.refresh();
+    expect(one.today()).toBe(0);
     await one.add(clock);
     expect(await one.calls()).toBe(1);
+    expect(one.today()).toBe(1);
+    // Over a minute old: /health still answers from memory at once, and starts a read in the background.
+    await two.add(clock);
+    clock = new Date(clock.getTime() + 61_000);
+    expect(one.today()).toBe(1);
+    await one.refresh();
+    expect(one.today()).toBe(2);
     expect(warnings).toEqual([]);
   });
 
@@ -148,6 +164,9 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     broken.count();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(warnings).toEqual(['could not count a PSI request (the measurement goes on): no database']);
-    expect(await broken.todayOrNull()).toBeNull();
+    // A count that cannot be read: /health says null, and the read never throws.
+    expect(broken.today()).toBeNull();
+    await broken.refresh();
+    expect(broken.today()).toBeNull();
   });
 });
