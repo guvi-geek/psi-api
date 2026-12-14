@@ -495,6 +495,30 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
   });
 
+  it('keeps a "did not start" alert open for a day with an empty run from older code, not closed as "finished: 0 done" (code review #1)', async () => {
+    await onlyPage('empty-run-alert');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const day = istDate(clock);
+    // The run an older version made while no page was on: done at once, with no items.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: day }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    // The next minutes: still open, no "finished" comment.
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(day);
+    expect(issues.comments.some((comment) => comment.body.startsWith(`The scan for ${day} finished`))).toBe(false);
+    // Once the day's window has ended: closed as a day no scan ran.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(day);
+  });
+
   it('reports no day the scan was off for, and gives a day it was switched on during its full margin (review #1)', async () => {
     await onlyPage('switched-on');
     const issues = new FakeIssues();

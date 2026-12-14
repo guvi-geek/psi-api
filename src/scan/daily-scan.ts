@@ -370,7 +370,10 @@ export class DailyScan {
     }
     if (issues) {
       for (const alert of await store.openAlerts()) {
-        const run = await store.run(alert.scanId);
+        const found = await store.run(alert.scanId);
+        // A run with no items (made by older code while no page was on) is no scan, as the open check counts it: its
+        // empty finish must not close the alert as "finished: 0 done" (code review #1).
+        const run = found && found.total > 0 ? found : null;
         // Still running: leave it open. With no scan, leave it open until the day's window has ended (its
         // deadline plus a day, as stallDue checks it), not at midnight: the deadline can fall after midnight
         // (a late scan time), and a server back after an outage can open the alert early the next morning.
