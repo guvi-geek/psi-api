@@ -11,8 +11,8 @@ import { istDate } from './scan/rules.js';
 export const PSI_CALLS_COLLECTION = 'psiCalls';
 /** PSI's default daily quota per project. PSI_DAILY_QUOTA overrides it. */
 export const DEFAULT_PSI_DAILY_QUOTA = 25_000;
-/** /health waits this long for the count, then answers without it. */
-export const PSI_CALLS_READ_MS = 1_000;
+/** How old the count kept in memory for /health may get before a new read starts in the background. */
+export const PSI_CALLS_REFRESH_MS = 60_000;
 /** A failing count logs at most this often, not once per request. */
 const WARN_EVERY_MS = 10 * 60 * 1000;
 
@@ -30,6 +30,9 @@ export interface PsiCallCounterOptions {
 
 export class PsiCallCounter {
   private lastWarnAt = 0;
+  /** Today's count as last read, plus this process's own calls since: what /health shows. */
+  private cached: { day: string; calls: number; readAt: number } | null = null;
+  private reading: Promise<void> | null = null;
 
   constructor(private readonly options: PsiCallCounterOptions) {}
 
@@ -58,6 +61,8 @@ export class PsiCallCounter {
       if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
       await write();
     }
+    // This process's own call shows at once; other processes' calls arrive with the next read.
+    if (this.cached?.day === istDate(at)) this.cached.calls += 1;
   }
 
   /** The requests counted for the India day of `at` (today by default); 0 before the first. */
@@ -66,17 +71,30 @@ export class PsiCallCounter {
     return doc?.calls ?? 0;
   }
 
-  /** Today's count for /health, or null when it cannot be read within PSI_CALLS_READ_MS. */
-  async todayOrNull(timeoutMs = PSI_CALLS_READ_MS): Promise<number | null> {
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    try {
-      return await Promise.race([this.calls().catch(() => null), late]);
-    } finally {
-      clearTimeout(timer);
-    }
+  /** Reads today's count into memory. One read at a time; it never rejects (a failed read keeps the old copy). */
+  refresh(): Promise<void> {
+    if (this.reading) return this.reading;
+    const at = this.now();
+    this.reading = this.calls(at)
+      .then((calls) => {
+        this.cached = { day: istDate(at), calls, readAt: at.getTime() };
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.reading = null;
+      });
+    return this.reading;
+  }
+
+  /**
+   * Today's count for /health, from memory: /health never waits on MongoDB (code review #2). A copy older than
+   * PSI_CALLS_REFRESH_MS, or from an earlier day, starts a read in the background. Null until today has been read.
+   */
+  today(): number | null {
+    const now = this.now();
+    const day = istDate(now);
+    if (!this.cached || this.cached.day !== day || now.getTime() - this.cached.readAt >= PSI_CALLS_REFRESH_MS) void this.refresh();
+    return this.cached?.day === day ? this.cached.calls : null;
   }
 
   private warnSometimes(error: unknown): void {

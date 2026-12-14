@@ -474,10 +474,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),
     cacheEntries: reportCache.size,
     activeJobs: [...jobs.values()].filter((job) => job.status === 'running').length,
-    // Today's PSI requests (India day), from every process on this database. Null when it cannot be read in
-    // time: /health still answers. A server that does not count (no counter) gives null for both, so the UI
-    // tells "not counted" (no quota) from "counted, not readable now" (a quota, no count).
-    psiCallsToday: options.psiCalls ? await options.psiCalls.todayOrNull() : null,
+    // Today's PSI requests (India day), from every process on this database, kept in memory and read again in the
+    // background each minute: /health never waits on MongoDB. Null until it has been read. A server that does not
+    // count (no counter) gives null for both, so the UI tells "not counted" (no quota) from "not read yet" (a quota).
+    psiCallsToday: options.psiCalls ? options.psiCalls.today() : null,
     psiDailyQuota: options.psiCalls ? (options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA) : null,
   }));
 
@@ -719,6 +719,8 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
       const quota = psiDailyQuotaFromEnv(process.env);
       // Called only once the server runs, after `app` exists.
       const psiCalls = new PsiCallCounter({ warn: (message) => app.log.warn(message) });
+      // Today's count read once at start, so the first /health has it.
+      void psiCalls.refresh();
       const scan = scanOff
         ? null
         : new DailyScan({

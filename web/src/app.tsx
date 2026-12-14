@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { type Health, type Targets } from './api';
 import { href, useRoute, type Route } from './router';
 import { ReportView } from './report-view';
@@ -10,9 +10,19 @@ import { ScanView } from './scan-view';
 import { Sidebar } from './sidebar';
 import { useApi } from './use-api';
 
-/** `version` changes when a run finishes, so the PSI call count is read again then. */
+/**
+ * `version` changes when a run finishes, so the PSI call count is read again then; so does coming back to the tab,
+ * as the daily scan's calls change it without a run here (code review #3).
+ */
 function HealthBadge({ version }: { version: number }) {
-  const { data, error } = useApi<Health>('/health', version);
+  const [focused, setFocused] = useState(0);
+  useEffect(() => {
+    const onFocus = () => setFocused((count) => count + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+  // Both only grow, so their sum changes whenever either does.
+  const { data, error } = useApi<Health>('/health', version + focused);
   if (error) return <span className="badge badge-bad" title={error.message}>Server not responding</span>;
   if (!data) return <span className="badge">Connecting</span>;
   return (
@@ -38,7 +48,7 @@ function PsiCallsToday({ health }: { health: Health }) {
   if (typeof health.psiDailyQuota !== 'number') return null;
   if (typeof calls !== 'number') {
     return (
-      <span className="badge badge-warn" title="The server counts its PSI calls, but could not read today's count in time. It is read again when the page loads or a run finishes.">
+      <span className="badge badge-warn" title="The server counts its PSI calls, but has not read today's count yet. It is read again when you come back to this tab or a run finishes.">
         PSI calls today: unavailable
       </span>
     );
@@ -46,7 +56,7 @@ function PsiCallsToday({ health }: { health: Health }) {
   return (
     <span
       className="badge"
-      title="PSI requests this server sent today (India day), retries included, as read when the page loaded or a run last finished. The CLI's calls are not counted."
+      title="PSI requests the server sent since midnight India time, retries included; the CLI's calls are not counted. Read again when you come back to this tab or a run finishes. Google's daily quota resets at midnight Pacific time (about 13:30 India time), so near the quota this count is a guide, not Google's own figure."
     >
       PSI calls today: {calls.toLocaleString('en-US')} of {health.psiDailyQuota.toLocaleString('en-US')}
     </span>
