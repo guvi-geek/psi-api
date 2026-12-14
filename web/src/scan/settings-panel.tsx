@@ -213,7 +213,8 @@ function TagOldReports({ onTag }: { onTag: () => Promise<{ found: number; tagged
       const { found, tagged } = await onTag();
       setResult(
         tagged === 0
-          ? { short: 'Nothing to tag', full: `All ${found} scan reports were already out of the report list.` }
+          ? // Not a count of reports: `found` counts the ids scan items name, some never saved (code review #2).
+            { short: 'Nothing to tag', full: found === 0 ? 'No scan reports yet.' : 'Nothing left to tag: no scan report is in the report list.' }
           : { short: `Tagged ${tagged}`, full: `Took ${tagged} old scan report${tagged === 1 ? '' : 's'} out of the report list.` },
       );
     } catch (error) {

@@ -133,7 +133,14 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
         <input type="checkbox" checked={showScans} onChange={(event) => toggleScans(event.target.checked)} /> Show scan reports
       </label>
       {error && <p className="muted">{error.message}</p>}
-      {list && reports.length === 0 && <p className="muted">{search ? 'No report matches.' : 'Pages you measure are saved here.'}</p>}
+      {list && reports.length === 0 && (
+        <p className="muted">
+          {search
+            ? 'No report matches.'
+            : // Hidden scan reports must not look like nothing saved (code review #3).
+              `Pages you measure are saved here.${showScans ? '' : ' Daily scan reports are hidden: tick Show scan reports above.'}`}
+        </p>
+      )}
 
       {groups.map((group) => (
         <section key={group.host} className="host-group">
