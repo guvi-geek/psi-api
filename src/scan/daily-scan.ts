@@ -389,11 +389,19 @@ export class DailyScan {
           await store.markAlertClosed(alert.scanId, now);
           log.info(`daily scan ${alert.scanId}: closed late-scan issue #${alert.issueNumber}`);
         } catch (error) {
-          // 410: the issue was deleted on GitHub, so there is nothing left to close: close the alert, or it is tried
-          // every 10 minutes for good. Not 404, which GitHub also answers to a token that lost access to the repo.
+          // 410: the issue is gone on GitHub (deleted, or Issues turned off for the repo), so there is nothing left to
+          // close: close the alert, or it is tried every 10 minutes for good. Not 404, which GitHub also answers to a
+          // token that lost access to the repo. GitHub's own reason goes in the log (code review #2).
           if (error instanceof GitHubError && error.status === 410) {
-            await store.markAlertClosed(alert.scanId, now);
-            log.info(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} was deleted on GitHub; alert closed`);
+            // Tried twice, as the other records; a failure leaves the lease, so the next try is in 10 minutes and the
+            // rest of this check goes on (code review #1).
+            const close = () => store.markAlertClosed(alert.scanId, now);
+            try {
+              await close().catch(() => close());
+              log.info(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} is gone on GitHub (${messageOf(error)}); alert closed`);
+            } catch (closeError) {
+              log.warn(`daily scan ${alert.scanId}: late-scan issue #${alert.issueNumber} is gone on GitHub, but the alert could not be closed (${messageOf(closeError)}); tried again in 10 minutes`);
+            }
           } else {
             log.warn(`daily scan ${alert.scanId}: could not close late-scan issue #${alert.issueNumber}: ${messageOf(error)}`);
           }
