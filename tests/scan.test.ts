@@ -47,16 +47,24 @@ class FakeIssues implements IssueClient {
   async comment(number: number, body: string) {
     this.comments.push({ number, body });
   }
+  /** Closes of issues this client had opened by then. */
+  private closedOwn = new Set<number>();
   async close(number: number) {
     this.closed.push(number);
+    // Ticks also close other days' alerts left open in the shared test database, often under the numbers this client
+    // hands out later: only a close of a number it had already opened closes one of its own.
+    if (number <= 100 + this.opened.length) this.closedOwn.add(number);
   }
-  /**
-   * As GitHub's list: an issue made by this client whose title starts with the prefix, lowest number first. Closes
-   * are not checked: ticks also close other days' alerts left in the shared test database, under the same numbers.
-   */
+  /** As GitHub's list: an open issue made by this client whose title starts with the prefix, lowest number first. */
   async findOpen(titlePrefix: string) {
-    const index = this.opened.findIndex((issue) => issue.title.startsWith(titlePrefix));
-    return index < 0 ? null : { number: 101 + index, url: `https://github.com/test/psi-api/issues/${101 + index}` };
+    for (const [index, issue] of this.opened.entries()) {
+      const number = 101 + index;
+      if (!issue.title.startsWith(titlePrefix) || this.closedOwn.has(number)) continue;
+      const state = (this as { state?: (n: number) => Promise<'open' | 'closed'> }).state;
+      if (state && (await state.call(this, number)) === 'closed') continue;
+      return { number, url: `https://github.com/test/psi-api/issues/${number}` };
+    }
+    return null;
   }
 }
 
@@ -735,7 +743,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(logs).toContain(`daily scan ${scanId}: found late-scan issue #${number} from an earlier try, and recorded it`);
   });
 
-  it('gives the claim back when GitHub refuses the issue, so the next minute tries again (PR #25 review)', async () => {
+  it('keeps the claim when GitHub refuses the issue too, and tries again after 10 minutes, not every minute (item 5 code review #2)', async () => {
     await onlyPage('refused');
     await scanOn();
     let refuse = 1;
@@ -751,7 +759,16 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     clock = new Date(clock.getTime() + 3 * HOUR);
     await scan.tick();
     expect(issues.opened).toHaveLength(0);
-    clock = new Date(clock.getTime() + 60_000);
+    expect(refuse).toBe(0);
+    // The next minutes do not ask GitHub again.
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(refuse).toBe(0);
+    expect(issues.opened).toHaveLength(0);
+    // Once the claim ends: no issue found, so it opens one.
+    clock = new Date(clock.getTime() + 10 * 60_000);
     await scan.tick();
     expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
   });
@@ -850,6 +867,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const { scanId } = await on.runNow('test');
     clock = new Date(clock.getTime() + 3 * HOUR);
     await on.tick();
+    // The flow off and the scan switched off too: still said, once a day (item 5 code review #3).
+    await store.saveSettings({ enabled: false }, 'test', clock);
     const off = scanWith(null);
     await off.tick();
     clock = new Date(clock.getTime() + 60_000);
@@ -1420,6 +1439,31 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     });
     expect(await store.items(scanId)).toMatchObject([{ kind: 'confirm', status: 'skipped' }]);
     expect(await store.run(scanId)).toMatchObject({ status: 'stopped' });
+  });
+
+  it('records a speed-drop issue GitHub made although its reply was lost, instead of opening a second (item 5 code review #1)', async () => {
+    const url = await onlyPage('drop-lost-reply');
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (lose-- > 0) throw new Error('GitHub POST /issues: no answer in 30 s');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    const scan = scanWith(issues, `drop-lost-reply-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    // Made on GitHub, but not recorded.
+    expect(issues.opened).toHaveLength(1);
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+    // The next bad day finds that issue and records it: still one issue.
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: 101 });
   });
 
   it('lets go of an issue closed by hand on GitHub, so a later drop opens a new one (fourth review #1)', async () => {

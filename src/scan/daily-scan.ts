@@ -10,7 +10,7 @@ import type { ReportStore } from '../report-store.js';
 import { runReport } from '../runner.js';
 import type { AggregatedReport, Strategy } from '../types.js';
 import { verdictWord } from '../verdict.js';
-import { DEFAULT_CHANGES, DROP_LABEL, GitHubError, type ChangesRepo, type IssueClient } from './github.js';
+import { DEFAULT_CHANGES, DROP_LABEL, type ChangesRepo, type IssueClient } from './github.js';
 import {
   BASELINE_DAYS,
   baselineOf,
@@ -20,6 +20,7 @@ import {
   isRecovered,
   issueBody,
   issueTitle,
+  issueTitlePrefix,
   istDate,
   istTime,
   nextDay,
@@ -358,9 +359,9 @@ export class DailyScan {
   private async checkStalled(now: Date, settings: { enabled: boolean; timeIst: string; enabledAt?: Date | null }): Promise<void> {
     const { store, issues, log } = this.options;
     const hours = this.options.stallAfterHours ?? STALL_AFTER_HOURS;
-    if (!issues && settings.enabled && this.openAlertsLogged !== istDate(now)) {
-      // The flow is off, so nothing closes the alerts opened while it was on: say so once a day (PR #25 review).
-      // Looked up once a day, not every minute.
+    if (!issues && this.openAlertsLogged !== istDate(now)) {
+      // The flow is off, so nothing closes the alerts opened while it was on: say so once a day (PR #25 review),
+      // also with the scan switched off (item 5 code review #3). Looked up once a day, not every minute.
       this.openAlertsLogged = istDate(now);
       const open = await store.openAlerts();
       if (open.length > 0) {
@@ -478,12 +479,11 @@ export class DailyScan {
     try {
       opened = await issues.open(stallTitle(state), stallBody(state, this.options.publicUrl), [STALL_LABEL], issues.assignee ? [issues.assignee] : []);
     } catch (error) {
-      // GitHub refused it (4xx): nothing was made, so give the claim back and try again next tick. Any other failure
-      // (5xx, no answer, a dropped connection) may have made the issue: keep the claim, so no tick opens another;
-      // once it ends, the retaken claim looks for the issue first (PR #25 review).
-      const refused = error instanceof GitHubError && error.status >= 400 && error.status < 500;
-      if (refused) await store.releaseAlert(day).catch(() => undefined);
-      log.warn(`daily scan ${day}: could not open the late-scan issue: ${messageOf(error)}${refused ? '' : '; looking for it before trying again in 10 minutes'}`);
+      // The claim is kept, whatever the failure: a 5xx, no answer or a dropped connection may have made the issue,
+      // so no tick opens another, and once the claim ends the retaken claim looks for it first (PR #25 review). A
+      // refusal (a token without access, a rate limit) is tried again every 10 minutes too, not every minute
+      // (item 5 code review #2).
+      log.warn(`daily scan ${day}: could not open the late-scan issue: ${messageOf(error)}; looking for it before trying again in 10 minutes`);
       return;
     }
     if (opened.assigned === false) log.warn(`daily scan ${day}: late-scan issue #${opened.number} opened without its owner ${issues.assignee}`);
@@ -759,8 +759,16 @@ export class DailyScan {
     const changes = await this.changesWindow(item, issues.changes ?? DEFAULT_CHANGES);
     const assignees = issues.assignee ? [issues.assignee] : [];
     let opened: { number: number; url: string; assigned?: boolean };
+    // An open issue GitHub made for this page although its reply was lost (no answer in time, or a 5xx after the
+    // write): recorded, instead of a second one (item 5 code review #1). If the lookup fails, the issue opens as before.
+    const earlier = issues.findOpen
+      ? await issues.findOpen(issueTitlePrefix(item.url, item.strategy), new Date(this.now().getTime() - 30 * 24 * 3600 * 1000)).catch((error) => {
+          log.warn(`daily scan ${item.scanId}: could not look for an open issue for ${label}: ${messageOf(error)}`);
+          return null;
+        })
+      : null;
     try {
-      opened = await issues.open(
+      opened = earlier ?? await issues.open(
         issueTitle(item.url, item.strategy, baseline, today),
         issueBody({
           url: item.url,
@@ -805,7 +813,7 @@ export class DailyScan {
     try {
       // The issue exists on GitHub now: a lost record would let the next drop open a second one.
       await record().catch(() => record());
-      log.info(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label}`);
+      log.info(`daily scan ${item.scanId}: ${earlier ? 'found and recorded open' : 'opened'} issue #${opened.number} for ${label}`);
     } catch (error) {
       log.warn(`daily scan ${item.scanId}: opened issue #${opened.number} for ${label} but could not record it (${messageOf(error)}); close any duplicate by hand`);
     }

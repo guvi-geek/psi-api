@@ -429,11 +429,6 @@ export class ScanStore {
     return taken.matchedCount === 1;
   }
 
-  /** Gives back a claim whose issue could not be opened, so the next tick tries again. */
-  async releaseAlert(scanId: string): Promise<void> {
-    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { claimedAt: new Date(0) });
-  }
-
   async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
   }
