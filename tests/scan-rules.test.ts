@@ -4,7 +4,7 @@ import { buildServer } from '../src/server.js';
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
 import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
-import { GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
+import { GitHubError, GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
@@ -666,6 +666,10 @@ describe('the late-scan alert (item 4)', () => {
     expect(stallTitle(stuck)).toBe('Daily scan late: 2026-12-10 stuck at 22 of 50 items');
     const body = stallBody(stuck, 'https://ui.test/');
     expect(body).toContain('was not done by 2026-12-10 10:00 IST, 3 hours later');
+    // A run that started late is named by its own deadline (PR #25 review).
+    const late = { ...stuck, deadline: { at: new Date('2026-12-10T06:30:00Z'), from: 'start' as const } };
+    expect(stallBody(late, 'https://ui.test')).toContain('was not done by 2026-12-10 12:00 IST, 3 hours after it started.');
+    expect(stallBody({ ...late, deadline: { ...late.deadline, from: 'switchOn' as const } }, 'https://ui.test')).toContain('3 hours after the scan was switched on.');
     expect(body).toContain('has 20 of 50 items done, 2 failed, 28 still queued or running');
     expect(body).toContain('Running longest: https://www.guvi.in/ (mobile), since 2026-12-10 07:30 IST, lease until 2026-12-10 07:40 IST');
     expect(body).toContain('- Daily scan view: https://ui.test/#/scan');
@@ -910,6 +914,35 @@ describe('the GitHub client', () => {
     const failure = await client.close(9).catch((error: Error) => error);
     expect(String(failure)).toContain('401 Bad credentials');
     expect(String(failure)).not.toContain('secret-token');
+  });
+
+  it('finds an open issue by its title, not a pull request or a closed one, lowest number first (PR #25 review)', async () => {
+    let asked = '';
+    const fetchImpl = (async (url: string) => {
+      asked = url;
+      return new Response(
+        JSON.stringify([
+          { number: 12, html_url: 'https://github.com/a/b/issues/12', title: 'Daily scan late: 2026-12-10 stuck at 1 of 2 items' },
+          { number: 9, html_url: 'https://github.com/a/b/pull/9', title: 'Daily scan late: 2026-12-10 fix', pull_request: {} },
+          { number: 11, html_url: 'https://github.com/a/b/issues/11', title: 'Daily scan late: 2026-12-10 did not start' },
+          { number: 8, html_url: 'https://github.com/a/b/issues/8', title: 'Daily scan late: 2026-12-1 did not start' },
+        ]),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl);
+    expect(await client.findOpen('Daily scan late: 2026-12-10 ', new Date('2026-12-09T18:30:00Z'))).toEqual({ number: 11, url: 'https://github.com/a/b/issues/11' });
+    expect(asked).toBe('https://api.github.com/repos/a/b/issues?state=open&since=2026-12-09T18%3A30%3A00.000Z&per_page=100');
+    expect(await client.findOpen('Daily scan late: 2026-12-11 ', new Date())).toBeNull();
+  });
+
+  it('gives up on a GitHub call with no answer, with an error that is not a refusal (PR #25 review)', async () => {
+    const fetchImpl = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl, { timeoutMs: 50 });
+    const failure = await client.open('t', 'b', []).catch((error: Error) => error);
+    expect(String(failure)).toContain('GitHub POST /issues: no answer in 0.05 s');
+    expect(failure).not.toBeInstanceOf(GitHubError);
   });
 });
 

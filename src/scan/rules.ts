@@ -72,6 +72,16 @@ export interface StallState {
   run: { total: number; done: number; failed: number; waiting: number; secondRuns?: number; trigger: 'schedule' | 'manual'; startedAt: Date } | null;
   /** The item running longest, when one is: a daily item, or a second run (`kind: 'confirm'`). */
   oldestRunning: { url: string; strategy: string; kind?: 'scan' | 'confirm'; startedAt: Date | null; leaseUntil: Date | null } | null;
+  /**
+   * The day's own deadline, when later than the scan time plus the hours: `from` says what it counts from (the
+   * scan's own start, or the switch-on time). Missing: the scan time plus the hours.
+   */
+  deadline?: { at: Date; from: 'start' | 'switchOn' };
+}
+
+/** The start of every late-scan alert title of a day: how an issue opened for that day is found again. */
+export function stallTitlePrefix(scanId: string): string {
+  return `Daily scan late: ${scanId} `;
 }
 
 const istClock = (when: Date) => `${istDate(when)} ${istTime(when)} IST`;
@@ -85,8 +95,9 @@ export function stallTitle(state: Pick<StallState, 'scanId' | 'run'>): string {
 }
 
 export function stallBody(state: StallState, publicUrl: string): string {
-  const deadline = istClock(stallDeadline(state.scanId, state.timeIst, state.hours));
-  const lines = [`The daily scan for ${state.scanId} (scan time ${state.timeIst} IST) was not done by ${deadline}, ${state.hours} hours later.`, ''];
+  const deadline = istClock(state.deadline?.at ?? stallDeadline(state.scanId, state.timeIst, state.hours));
+  const after = !state.deadline ? 'later' : state.deadline.from === 'start' ? 'after it started' : 'after the scan was switched on';
+  const lines = [`The daily scan for ${state.scanId} (scan time ${state.timeIst} IST) was not done by ${deadline}, ${state.hours} hours ${after}.`, ''];
   if (!state.run) {
     lines.push(
       'No scan was started that day. The scan starts by itself at the scan time when it is on and at least one page is on, so check the page list and the server log.',
