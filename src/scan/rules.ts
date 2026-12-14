@@ -393,6 +393,14 @@ export function pathOf(url: string): string {
 
 const round = (value: number) => Math.round(value);
 
+/**
+ * The start of every speed-drop issue title of one page and strategy, whatever the scores: how an issue GitHub made
+ * for it, although its reply was lost, is found again.
+ */
+export function issueTitlePrefix(url: string, strategy: Strategy): string {
+  return `Speed drop: ${pathOf(url)} (${strategy}), `;
+}
+
 export function issueTitle(
   url: string,
   strategy: Strategy,

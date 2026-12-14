@@ -368,6 +368,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     ];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       // Paged by id: only items after the last one seen, and only those still unfilled.
@@ -416,6 +418,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     ];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
@@ -471,6 +475,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     const items = [{ _id: 'a', reportId: 'r-a' }];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
@@ -547,6 +553,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     let openDay: string | null | undefined = undefined; // the opening day's item: not filled yet
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
@@ -583,6 +591,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     const issueWrites: Array<string | null> = [];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
