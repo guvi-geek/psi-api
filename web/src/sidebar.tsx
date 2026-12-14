@@ -21,12 +21,16 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
   // The daily scan's reports (about 50 a day) stay out of the list unless shown. Remembered per
   // browser; storage can be blocked, which only means the toggle starts off.
   const [showScans, setShowScans] = useState(false);
+  // The list waits for the stored choice, so a browser with scan reports shown loads the list once, not
+  // first without them (item 5 code review #5). Read after the first render: the page is built ahead.
+  const [choiceRead, setChoiceRead] = useState(false);
   useEffect(() => {
     try {
       setShowScans(localStorage.getItem(SHOW_SCANS_KEY) === '1');
     } catch {
       /* no storage: off */
     }
+    setChoiceRead(true);
   }, []);
   function toggleScans(on: boolean) {
     setShowScans(on);
@@ -52,6 +56,7 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
 
   // The first page: again after each finished run (version) and for each search.
   useEffect(() => {
+    if (!choiceRead) return;
     let live = true;
     generation.current += 1;
     const loading = generation.current;
@@ -76,7 +81,7 @@ export function Sidebar({ activeId, version, scanActive = false }: { activeId?: 
       live = false;
       request.abort();
     };
-  }, [search, version, showScans]);
+  }, [search, version, showScans, choiceRead]);
 
   async function loadMore() {
     // A list waiting for a newer first page: its cursor would skip or repeat reports.

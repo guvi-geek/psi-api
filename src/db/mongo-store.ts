@@ -52,7 +52,9 @@ export const REQUIRED_INDEXES: IndexSpec[] = [
  * Indexes `npm run db:indexes` also creates, which the server does not require: without them the
  * queries still work, only slower. The plain report list leaves the daily scan's reports out
  * (`summary.source` not 'scan'); walking the reportId index, it reads past every scan report to fill
- * a page, about 50 more a day. This index lets it read only the reports that are not the scan's (code review #5).
+ * a page, about 50 more a day. With this index MongoDB can read only the reports that are not the scan's
+ * instead, all of them, keeping the newest page in memory: "not 'scan'" is two ranges of the first key, so
+ * the index cannot give reportId order. It picks whichever plan reads less (code review #5; item 5 code review #4).
  */
 export const OPTIONAL_INDEXES: IndexSpec[] = [
   { collection: COLLECTIONS.summaries, keys: { 'summary.source': 1, reportId: -1 }, unique: false },
@@ -359,7 +361,8 @@ export class MongoStore implements ReportStore {
 
   async listSummaries(options: ListOptions = {}): Promise<ReportSummary[]> {
     // Report ids are timestamp-prefixed, so a reverse sort is newest first, as the file store lists them.
-    // The sort walks the unique reportId index, so a page reads only that page.
+    // The sort walks the unique reportId index, so a page reads only that page, plus, without scans=1, the daily
+    // scan's reports it passes over (see OPTIONAL_INDEXES).
     // It reads the small summaries collection, never the report text: a search that has to scan
     // reads only small documents, and is stopped after SEARCH_MAX_MS.
     const filter = listFilter(options);
