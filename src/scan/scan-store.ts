@@ -36,6 +36,8 @@ export interface ScanAlert {
   closedAt: Date | null;
   /** When the closing comment was posted. Set, the comment is not posted again when the close itself failed. */
   endCommentedAt?: Date | null;
+  /** When a tick or process took the close (comment, then close): a lease, so only one of them closes it. */
+  closingAt?: Date | null;
 }
 
 const alertId = (scanId: string) => `stall-${scanId}`;
@@ -385,7 +387,7 @@ export class ScanStore {
    * insert the day's record, or a later one when the record is still `opening` and its claim is older
    * than `leaseMs` (the holder crashed, or gave the claim back after a failed open).
    */
-  async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+  async claimAlert(scanId: string, now: Date, leaseMs: number): Promise<'new' | 'retaken' | false> {
     try {
       const inserted = await atomicUpsert<ScanAlert>(
         this.db,
@@ -393,7 +395,7 @@ export class ScanStore {
         { _id: alertId(scanId) },
         { scanId, state: 'opening', claimedAt: now, issueNumber: null, issueUrl: null, openedAt: null, closedAt: null },
       );
-      if (inserted.upsertedCount === 1) return true;
+      if (inserted.upsertedCount === 1) return 'new';
     } catch (error) {
       // Two inserts at once: the other one won.
       if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
@@ -405,7 +407,26 @@ export class ScanStore {
       { _id: alertId(scanId), state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } },
       { claimedAt: now },
     );
-    return retaken.matchedCount === 1;
+    // Retaken: an earlier try may have opened the issue on GitHub without recording it.
+    return retaken.matchedCount === 1 ? 'retaken' : false;
+  }
+
+  /**
+   * Takes the close of an open alert (its comment, then the close) for `leaseMs`: true for one caller only, so two
+   * ticks or two processes never both post the closing comment. A close that fails is taken again once the lease ends.
+   */
+  async claimAlertClose(scanId: string, now: Date, leaseMs: number): Promise<boolean> {
+    const taken = await update<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      {
+        _id: alertId(scanId),
+        state: 'open',
+        $or: [{ closingAt: null }, { closingAt: { $lt: new Date(now.getTime() - leaseMs) } }],
+      } as Filter<ScanAlert>,
+      { closingAt: now },
+    );
+    return taken.matchedCount === 1;
   }
 
   /** Gives back a claim whose issue could not be opened, so the next tick tries again. */
