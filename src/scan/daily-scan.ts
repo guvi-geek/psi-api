@@ -414,7 +414,7 @@ export class DailyScan {
     if (claim === 'retaken' && issues.findOpen) {
       let found: { number: number; url: string } | null;
       try {
-        found = await issues.findOpen(digestTitle(monday), new Date(scanTime), DIGEST_LABEL);
+        found = await this.findDigest(issues, monday, new Date(scanTime));
       } catch (error) {
         log.warn(`daily scan: could not look for an earlier weekly digest for ${monday}: ${messageOf(error)}`);
         return;
@@ -469,8 +469,7 @@ export class DailyScan {
       if (!(await store.claimDigest(stale.monday, stale.isoWeek, now, ALERT_CLAIM_MS))) continue;
       let found: { number: number; url: string } | null;
       try {
-        // By its label too: over a window of weeks, other open issues could push it off the one page read (third review #1).
-        found = await issues.findOpen!(digestTitle(stale.monday), new Date(Date.parse(`${stale.monday}T00:00:00+05:30`)), DIGEST_LABEL);
+        found = await this.findDigest(issues, stale.monday, new Date(Date.parse(`${stale.monday}T00:00:00+05:30`)));
       } catch (error) {
         log.warn(`daily scan: could not look for the weekly digest of ${stale.monday}: ${messageOf(error)}`);
         continue;
@@ -516,6 +515,15 @@ export class DailyScan {
         }
       }
     }
+  }
+
+  /**
+   * A week's digest left open on GitHub by an earlier try: by its title among the `scan-digest` issues first, so other
+   * open issues cannot push it off the one page read over a window of weeks (third review #1); then by its title alone,
+   * as open() drops a label GitHub refuses and the digest may carry none (fourth review #1).
+   */
+  private async findDigest(issues: IssueClient, monday: string, since: Date): Promise<{ number: number; url: string } | null> {
+    return (await issues.findOpen!(digestTitle(monday), since, DIGEST_LABEL)) ?? (await issues.findOpen!(digestTitle(monday), since));
   }
 
   /** What a week's digest says: read from the scan's collections, the perf issues and the PSI call count. */

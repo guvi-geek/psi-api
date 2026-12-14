@@ -840,6 +840,19 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.digest(missing)).toMatchObject({ state: 'skipped' });
   });
 
+  it('finds a digest GitHub made without its label, so it neither opens a second nor marks the week skipped (fourth review #1)', async () => {
+    await onlyPage('digest-unlabelled');
+    const monday = toMonday();
+    const issues = new FakeIssues();
+    const old = addDays(monday, -7);
+    const tried = new Date(clock.getTime() - 20 * 60_000);
+    await store.claimDigest(old, digestWeek(old), tried, 10 * 60_000);
+    // Opened with no label, as open() leaves it when GitHub refuses the label.
+    const unlabelled = await issues.open(`Weekly scan digest: ${addDays(old, -6)} to ${old}`, 'body', []);
+    await scanWith(issues).tick();
+    expect(await store.digest(old)).toMatchObject({ state: 'open', issueNumber: unlabelled.number });
+  });
+
   it('leaves an earlier week\'s digest opening when its lookup fails, and still opens this week\'s (third review #2, #5)', async () => {
     const lookups: string[] = [];
     class LookupDown extends FakeIssues {
