@@ -39,11 +39,13 @@ class FakeIssues implements IssueClient {
   readonly repo = 'test/psi-api';
   constructor(readonly assignee: string | null = null) {}
   opened: Array<{ title: string; body: string; labels: string[]; assignees?: string[] }> = [];
+  /** Numbers start after this. A test that looks issues up in the shared database's records sets its own. */
+  base = 100;
   comments: Array<{ number: number; body: string }> = [];
   closed: number[] = [];
   async open(title: string, body: string, labels: string[], assignees?: string[]) {
     this.opened.push({ title, body, labels, ...(assignees?.length ? { assignees } : {}) });
-    return { number: 100 + this.opened.length, url: `https://github.com/test/psi-api/issues/${100 + this.opened.length}` };
+    return { number: this.base + this.opened.length, url: `https://github.com/test/psi-api/issues/${this.base + this.opened.length}` };
   }
   async comment(number: number, body: string) {
     this.comments.push({ number, body });
@@ -54,12 +56,12 @@ class FakeIssues implements IssueClient {
     this.closed.push(number);
     // Ticks also close other days' alerts left open in the shared test database, often under the numbers this client
     // hands out later: only a close of a number it had already opened closes one of its own.
-    if (number <= 100 + this.opened.length) this.closedOwn.add(number);
+    if (number > this.base && number <= this.base + this.opened.length) this.closedOwn.add(number);
   }
   /** As GitHub's list: an open issue made by this client whose title starts with the prefix, lowest number first. */
   async findOpen(titlePrefix: string, _since?: Date, label?: string) {
     for (const [index, issue] of this.opened.entries()) {
-      const number = 101 + index;
+      const number = this.base + 1 + index;
       if (!issue.title.startsWith(titlePrefix) || this.closedOwn.has(number)) continue;
       if (label && !issue.labels.includes(label)) continue;
       const state = (this as { state?: (n: number) => Promise<'open' | 'closed'> }).state;
@@ -1813,6 +1815,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
       }
     }
     const issues = new LostReply();
+    // Numbers no other test's record in the shared database holds.
+    issues.base = randomInt(1_000_000, 2_000_000);
     const scan = scanWith(issues, `drop-lost-reply-${tag}`);
     await scanDay(scan, 0, 90);
     await scanDay(scan, 1, 90);
@@ -1824,7 +1828,27 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // The next bad day finds that issue and records it: still one issue.
     await scanDay(scan, 1, 60);
     expect(issues.opened).toHaveLength(1);
-    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: 101 });
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: issues.base + 1 });
+  });
+
+  it('does not take another host\'s open issue for the same path as this page\'s (item 4 code review, 15 Dec #1)', async () => {
+    const url = await onlyPage('drop-other-host');
+    const other = new URL(url);
+    other.host = 'other-host.test';
+    const issues = new FakeIssues();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    // The other host's page has an open drop issue whose title shows the same path.
+    const theirs = await issues.open(`Speed drop: ${new URL(url).pathname}${new URL(url).search} (mobile), 90 → 60`, 'body', ['perf-drop']);
+    await store.addIssue({ url: other.href, strategy: 'mobile', issueNumber: theirs.number, issueUrl: theirs.url, state: 'open', openedAt: clock, closedAt: null, openScanId: istDate(clock), baseline: { score: 90, lcp: null, tbt: null, cls: null, fcp: null, speedIndex: null, verdict: 'PASS', reportId: null, days: 3 }, goodDays: 0, lastGoodScanId: null });
+    const scan = scanWith(issues, `drop-other-host-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    // This page gets its own issue; the other page keeps its own.
+    expect(issues.opened).toHaveLength(2);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: theirs.number + 1 });
+    expect(await store.openIssue(other.href, 'mobile')).toMatchObject({ issueNumber: theirs.number });
   });
 
   it('lets go of an issue closed by hand on GitHub, so a later drop opens a new one (fourth review #1)', async () => {
