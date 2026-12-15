@@ -578,7 +578,7 @@ export class DailyScan {
         continue;
       }
       // Tried twice, as the other records; a failure only logs, and the claim brings it back in 10 minutes.
-      const settle = issue ? () => store.markAlertOpen(day, issue.number, issue.url, now) : () => store.markAlertDropped(day, now);
+      const settle = issue ? () => store.markAlertOpen(day, issue.number, issue.url, now, true) : () => store.markAlertDropped(day, now);
       try {
         await settle().catch(() => settle());
       } catch (error) {

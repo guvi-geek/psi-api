@@ -252,6 +252,25 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     expect(await listed(unlisted)).toEqual([]);
   });
 
+  it('keeps the tag when a tagged report with no list entry is rewritten before the entry is rebuilt (item 5 self-review #2)', async () => {
+    const db = getDBName();
+    const listed = async (reportId: string) =>
+      (await find<{ reportId: string }>(db, COLLECTIONS.summaries, { ...listFilter({}), reportId })).map((doc) => doc.reportId);
+    const source = freshId();
+    const saved = storedReport(source);
+    await store.saveReport(saved.report, saved.runs);
+    const { _id, ...fields } = (await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: source }))!;
+    const unlisted = freshId('desktop');
+    const text = JSON.stringify({ ...JSON.parse(fields.report as string), reportId: unlisted });
+    await update(db, COLLECTIONS.reports, { reportId: unlisted }, { ...fields, reportId: unlisted, report: text, summary: { ...(fields.summary as object), reportId: unlisted } }, { upsert: true });
+    await store.tagScanReports([unlisted]);
+    // A reanalyze rewrites it from its JSON, which carries no tag, before the fill adds its list entry.
+    await store.updateReport(JSON.parse(text));
+    expect(await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: unlisted })).toMatchObject({ summary: { source: 'scan' } });
+    expect(await count(db, COLLECTIONS.summaries, { reportId: unlisted })).toBe(1);
+    expect(await listed(unlisted)).toEqual([]);
+  });
+
   describe('the UI server on MongoDB', () => {
     let app: FastifyInstance;
     let calls = 0;

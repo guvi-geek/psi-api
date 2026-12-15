@@ -4,7 +4,7 @@ import { buildServer } from '../src/server.js';
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
 import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
-import { GitHubError, GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
+import { FIND_OPEN_MAX_PAGES, GitHubError, GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
@@ -962,6 +962,18 @@ describe('the GitHub client', () => {
     expect(await client.findOpen('Daily scan late: 2026-12-10 ', new Date('2026-12-09T18:30:00Z'))).toEqual({ number: 12, url: 'https://github.com/a/b/issues/12' });
     // Page 2 held fewer than 100: the last one read.
     expect(asked.map((url) => new URL(url).searchParams.get('page'))).toEqual(['1', '2']);
+  });
+
+  it('fails, not "none", when it stops at the page limit with nothing found (item 5 self-review #4)', async () => {
+    let pages = 0;
+    const fetchImpl = (async () => {
+      pages += 1;
+      const issues = Array.from({ length: 100 }, (_, n) => ({ number: 100_000 - pages * 100 - n, html_url: 'https://github.com/a/b/issues/1', title: `Speed drop: /p${n} (mobile), 90 → 60` }));
+      return new Response(JSON.stringify(issues), { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl);
+    await expect(client.findOpen('Daily scan late: 2026-12-10 ', new Date('2026-12-09T18:30:00Z'))).rejects.toThrow('stopped looking');
+    expect(pages).toBe(FIND_OPEN_MAX_PAGES);
   });
 
   it('gives up on a GitHub call with no answer, with an error that is not a refusal (PR #25 review)', async () => {

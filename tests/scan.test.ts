@@ -838,6 +838,15 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
   });
 
+  it('records a found issue only while the alert is still opening (item 5 self-review #5)', async () => {
+    const day = istDate(clock);
+    await store.claimAlert(day, clock, 10 * 60_000);
+    await store.markAlertDropped(day, clock);
+    // Another process closed it meanwhile: a late recording leaves it closed.
+    await store.markAlertOpen(day, 7, 'https://github.com/test/psi-api/issues/7', clock, true);
+    expect(await store.alert(day)).toMatchObject({ state: 'closed', issueNumber: null });
+  });
+
   it('closes, with no issue, an alert that never opened once its scan finished, and keeps one whose scan still runs (PR #25 follow-up)', async () => {
     await onlyPage('stale-alert-none');
     await scanOn();

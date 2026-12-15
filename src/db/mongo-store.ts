@@ -284,11 +284,16 @@ export class MongoStore implements ReportStore {
   async updateReport(input: AggregatedReport): Promise<void> {
     assertReportId(input.reportId);
     // A scan report tagged after it was saved ("Tag old scan reports") carries the tag only in its list
-    // entry. Keep it: a rewrite must not put that report back into the report list.
+    // entry and its stored list fields, not in its JSON. Keep it: a rewrite must not put that report back into the
+    // report list. Both are read: a report whose list entry is missing (to be rebuilt by the fill) is tagged in its
+    // stored list fields only (item 5 self-review #2).
     let report = input;
     if (!report.source) {
-      const entry = await findOne<SummaryDoc>(getDBName(), COLLECTIONS.summaries, { reportId: report.reportId }, { projection: { 'summary.source': 1 } });
-      if (entry?.summary?.source === 'scan') report = { ...report, source: 'scan' };
+      const [entry, stored] = await Promise.all([
+        findOne<SummaryDoc>(getDBName(), COLLECTIONS.summaries, { reportId: report.reportId }, { projection: { 'summary.source': 1 } }),
+        findOne<ReportDoc>(getDBName(), COLLECTIONS.reports, { reportId: report.reportId }, { projection: { 'summary.source': 1 } }),
+      ]);
+      if (entry?.summary?.source === 'scan' || stored?.summary?.source === 'scan') report = { ...report, source: 'scan' };
     }
     const result = await update<ReportDoc>(
       getDBName(),

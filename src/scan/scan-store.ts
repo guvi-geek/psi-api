@@ -451,8 +451,13 @@ export class ScanStore {
     return taken.matchedCount === 1;
   }
 
-  async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
-    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  /**
+   * Records the alert's issue. `onlyIfOpening`: only while the alert is still `opening`, so a caller whose claim may
+   * have run out (a slow lookup) never reopens an alert another process has closed since (item 5 self-review #5).
+   */
+  async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date, onlyIfOpening = false): Promise<void> {
+    const filter = onlyIfOpening ? { _id: alertId(scanId), state: 'opening' as const } : { _id: alertId(scanId) };
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, filter, { state: 'open', issueNumber, issueUrl, openedAt: now });
   }
 
   /** Records the closing comment, so a close that fails is tried again without posting the comment again. */

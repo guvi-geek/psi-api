@@ -192,6 +192,7 @@ export class GitHubIssues implements IssueClient {
   async findOpen(titlePrefix: string, since: Date) {
     type Listed = { number: number; html_url: string; title: string; pull_request?: unknown };
     const matches: Listed[] = [];
+    let complete = false;
     // Every page, not the first 100 only: a caller takes "none found" as "none exists", and an issue pushed off the
     // first page by newer ones would be left open for good (follow-up self-review #1). `since` bounds the walk; a page
     // of fewer than 100 is the last.
@@ -200,7 +201,15 @@ export class GitHubIssues implements IssueClient {
       const issues = await this.call<Listed[]>('GET', `/issues${query}`, undefined);
       // The list holds pull requests too; the title, not a label, so an issue opened without its label is found.
       matches.push(...issues.filter((issue) => !issue.pull_request && issue.title.startsWith(titlePrefix)));
-      if (issues.length < 100) break;
+      if (issues.length < 100) {
+        complete = true;
+        break;
+      }
+    }
+    // Stopped at the page limit with nothing found: not known whether one exists further on. An error, not "none":
+    // a caller that takes "none" as "none exists" would leave that issue open for good (item 5 self-review #4).
+    if (!complete && matches.length === 0) {
+      throw new Error(`GitHub GET /issues: more than ${FIND_OPEN_MAX_PAGES * 100} open issues since ${since.toISOString()}; stopped looking`);
     }
     const found = matches.sort((a, b) => a.number - b.number)[0];
     return found ? { number: found.number, url: found.html_url } : null;
