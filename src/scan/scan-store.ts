@@ -446,6 +446,29 @@ export class ScanStore {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { state: 'closed', closedAt: now });
   }
 
+  /**
+   * Alerts of the days from `since` still `opening` whose claim is older than `leaseMs`: an open that failed, or whose
+   * reply was lost.
+   */
+  staleOpeningAlerts(since: string, now: Date, leaseMs: number): Promise<ScanAlert[]> {
+    return find<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      { scanId: { $gte: since }, state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } } as Filter<ScanAlert>,
+      { sort: { scanId: 1 } },
+    );
+  }
+
+  /** An alert that never opened, no longer needed and not found on GitHub: closed with no issue. */
+  async markAlertDropped(scanId: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { state: 'closed', closedAt: now });
+  }
+
+  /** The late-scan alert record of a day, or null when none was claimed. */
+  alert(scanId: string): Promise<ScanAlert | null> {
+    return findOne<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) });
+  }
+
   /** Alerts whose issue is open on GitHub. */
   openAlerts(): Promise<ScanAlert[]> {
     return find<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { state: 'open' }, { sort: { scanId: 1 } });
