@@ -136,6 +136,8 @@ export class DailyScan {
   private stallLogged: string | null = null;
   /** The IST day the "alerts left open, flow off" line was logged, so it logs once a day. */
   private openAlertsLogged: string | null = null;
+  /** The IST day a failed lookup of each stale alert was last logged, so it logs once a day, not every 10 minutes. */
+  private staleLookupLogged = new Map<string, string>();
   /** A late-scan check still running (GitHub can be slow): a tick that finds one skips its own. */
   private checking = false;
   private timer: NodeJS.Timeout | null = null;
@@ -369,6 +371,11 @@ export class DailyScan {
       }
     }
     if (issues) {
+      // First, so the close loop below closes what this finds (PR #25 follow-up).
+      // Caught: an error here must not stop this minute's closes and opens (follow-up self-review #2).
+      await this.settleStaleAlerts(issues, now, settings.timeIst, hours).catch((error) =>
+        log.warn(`daily scan: settling late-scan alerts left opening failed: ${messageOf(error)}`),
+      );
       for (const alert of await store.openAlerts()) {
         const found = await store.run(alert.scanId);
         // A run with no items (made by older code while no page was on) is no scan, as the open check counts it: its
@@ -533,6 +540,54 @@ export class DailyScan {
     const tagged = await reports.tagScanReports(ids);
     log.info(`daily scan: ${by} tagged ${tagged} old scan report(s) out of the report list (${ids.length} scan reports in all)`);
     return { found: ids.length, tagged };
+  }
+
+  /**
+   * Alerts left `opening` past their claim whose day no longer needs one (PR #25 follow-up). GitHub may have made the
+   * issue although its reply was lost, or both records failed; if the scan then finished within the claim, the open
+   * check below returns before its retake, so nothing would look for that issue and it would stay open on GitHub. Each
+   * such alert is retaken and looked for by title: the issue found is recorded, so the close loop closes it with its
+   * comment; none found, the alert is closed with no issue. An alert whose day still needs one (its scan running, or
+   * its day's window not over with no scan) is skipped: on its due day with the scan on, the open check retakes it;
+   * otherwise (the scan switched off, or a run still going past its day's window) it waits here until its run ends,
+   * and its issue, if GitHub made one, stays open meanwhile, as the scan is still late (follow-up self-review #4).
+   */
+  private async settleStaleAlerts(issues: IssueClient, now: Date, timeIst: string, hours: number): Promise<void> {
+    const { store, log } = this.options;
+    if (!issues.findOpen) return;
+    // The last 7 days: an older one is not looked for again on every check.
+    const since = istDate(new Date(now.getTime() - 7 * 24 * 3600 * 1000));
+    for (const alert of await store.staleOpeningAlerts(since, now, ALERT_CLAIM_MS)) {
+      const day = alert.scanId;
+      const found = await store.run(day);
+      // As the close loop: a run with no items is no scan.
+      const run = found && found.total > 0 ? found : null;
+      if (run?.status === 'running') continue;
+      if (!run && now.getTime() < stallDeadline(day, timeIst, hours).getTime() + 24 * 3600 * 1000) continue;
+      if ((await store.claimAlert(day, now, ALERT_CLAIM_MS)) !== 'retaken') continue;
+      let issue: { number: number; url: string } | null;
+      try {
+        issue = await issues.findOpen(stallTitlePrefix(day), new Date(Date.parse(`${day}T00:00:00+05:30`)));
+      } catch (error) {
+        // Not known whether one exists: the claim holds, and it is looked for again once the claim ends. Logged once a
+        // day per alert, not each time (follow-up self-review #5).
+        if (this.staleLookupLogged.get(day) !== istDate(now)) {
+          this.staleLookupLogged.set(day, istDate(now));
+          log.warn(`daily scan ${day}: could not look for a late-scan issue left by an earlier try: ${messageOf(error)}`);
+        }
+        continue;
+      }
+      // Tried twice, as the other records; a failure only logs, and the claim brings it back in 10 minutes.
+      const settle = issue ? () => store.markAlertOpen(day, issue.number, issue.url, now) : () => store.markAlertDropped(day, now);
+      try {
+        await settle().catch(() => settle());
+      } catch (error) {
+        log.warn(`daily scan ${day}: could not record the late-scan alert left by an earlier try (${messageOf(error)}); tried again in 10 minutes`);
+        continue;
+      }
+      if (issue) log.info(`daily scan ${day}: found late-scan issue #${issue.number} left by an earlier try, and recorded it, so it closes`);
+      else log.info(`daily scan ${day}: a late-scan alert that never opened is no longer needed; closed with no issue`);
+    }
   }
 
   /** "Run now": today's scan, unless one already ran today. */

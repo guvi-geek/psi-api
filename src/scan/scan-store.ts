@@ -29,7 +29,9 @@ export interface ScanAlert {
   scanId: string;
   /**
    * `opening`: claimed, the GitHub issue not opened yet, or its open failed. The claim is kept either way; once it is
-   * older than the lease, it is retaken, and the issue is looked for by title before another is opened.
+   * older than the lease, it is retaken, and the issue is looked for by title before another is opened. `closed` with
+   * no issue number: an alert that never opened, closed once its day no longer needed one. Like any closed alert, it
+   * ends that day's alerts: a later Retry of the day that hangs opens none (follow-up self-review #6).
    */
   state: 'opening' | 'open' | 'closed';
   claimedAt: Date;
@@ -460,6 +462,29 @@ export class ScanStore {
 
   async markAlertClosed(scanId: string, now: Date): Promise<void> {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { state: 'closed', closedAt: now });
+  }
+
+  /**
+   * Alerts of the days from `since` still `opening` whose claim is older than `leaseMs`: an open that failed, or whose
+   * reply was lost.
+   */
+  staleOpeningAlerts(since: string, now: Date, leaseMs: number): Promise<ScanAlert[]> {
+    return find<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      { scanId: { $gte: since }, state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } } as Filter<ScanAlert>,
+      { sort: { scanId: 1 } },
+    );
+  }
+
+  /** An alert that never opened, no longer needed and not found on GitHub: closed with no issue. */
+  async markAlertDropped(scanId: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { state: 'closed', closedAt: now });
+  }
+
+  /** The late-scan alert record of a day, or null when none was claimed. */
+  alert(scanId: string): Promise<ScanAlert | null> {
+    return findOne<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) });
   }
 
   /** Alerts whose issue is open on GitHub. */

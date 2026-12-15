@@ -793,6 +793,78 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(logs).toContain(`daily scan ${scanId}: found late-scan issue #${number} from an earlier try, and recorded it`);
   });
 
+  /** Finishes a run's items now, each with a good result. */
+  const finishRun = async (scan: DailyScan, scanId: string) => {
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      await scan.record(item, { reportId: `stale-${scanId}`, metrics: metrics(90) });
+    }
+    await store.finishRunIfDone(scanId, clock);
+  };
+
+  it('closes the issue of an alert whose reply was lost when its scan then finished within the claim (PR #25 follow-up)', async () => {
+    await onlyPage('stale-alert-made');
+    await scanOn();
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (lose-- > 0) throw new Error('GitHub POST /issues: no answer in 30 s');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    // Made on GitHub, but the alert stays opening.
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // The scan finishes within the claim: the open check no longer retakes it.
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    await finishRun(scan, scanId);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Once the claim ends, the issue is found, recorded and closed with its comment.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    const number = issues.base + 1;
+    expect(await store.alert(scanId)).toMatchObject({ state: 'closed', issueNumber: number });
+    expect(issues.closed).toContain(number);
+    expect(issues.comments.find((comment) => comment.number === number)?.body).toContain(`The scan for ${scanId} finished`);
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+  });
+
+  it('closes, with no issue, an alert that never opened once its scan finished, and keeps one whose scan still runs (PR #25 follow-up)', async () => {
+    await onlyPage('stale-alert-none');
+    await scanOn();
+    class Refused extends FakeIssues {
+      override async open(): Promise<never> {
+        throw new GitHubError(403, 'GitHub POST /issues: 403 Resource not accessible by integration');
+      }
+    }
+    const issues = new Refused();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Still running past the claim: left for the open check, which tries again.
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Finished: once the claim ends, nothing is found, and the alert closes with no issue.
+    await finishRun(scan, scanId);
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'closed', issueNumber: null });
+    expect(issues.closed.filter((number) => number > issues.base)).toEqual([]);
+  });
+
   it('closes the alert of an issue gone on GitHub (410), on the comment or the close, instead of trying it for good', async () => {
     // The comment answers 410 (deleted); or the comment is posted and the close answers 410 (Issues turned off),
     // which closes the alert too, with GitHub's reason in the log (code review #2, #5).
