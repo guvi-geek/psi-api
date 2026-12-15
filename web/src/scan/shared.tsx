@@ -37,6 +37,8 @@ export interface ScanState {
   settings: { enabled: boolean; timeIst: string; strategies: Strategy[]; runs: number; updatedAt: string | null; updatedBy: string | null };
   /** `offReason`: why the issue flow is off, in words (missing from an older server). */
   issues: { on: boolean; repo: string | null; offReason?: string | null };
+  /** Open late-scan alerts: a day whose scan did not start, or stalled, past its deadline. Missing from an older server. */
+  lateScans?: Array<{ scanId: string; issueNumber: number | null; issueUrl: string | null }>;
   lastRun: {
     scanId: string;
     status: 'running' | 'done' | 'stopped';

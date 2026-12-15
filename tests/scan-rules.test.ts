@@ -4,7 +4,7 @@ import { buildServer } from '../src/server.js';
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { DailyScan, isPermanentReadError, MAX_READ_TRIES, reportVersion } from '../src/scan/daily-scan.js';
 import type { ScanItem, ScanStore } from '../src/scan/scan-store.js';
-import { GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
+import { GitHubError, GitHubIssues, issueClientFromEnv, type IssueClient } from '../src/scan/github.js';
 import {
   baselineOf,
   baselineSentence,
@@ -22,6 +22,12 @@ import {
   pauseNote,
   previousDay,
   recoveryCommentByVerdict,
+  stallBody,
+  stallDeadline,
+  stallDue,
+  stallEndComment,
+  stallHoursFrom,
+  stallTitle,
   recoveryCommentWithoutTable,
   sameVersion,
   scoreComparable,
@@ -362,6 +368,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     ];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       // Paged by id: only items after the last one seen, and only those still unfilled.
@@ -410,6 +418,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     ];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
@@ -465,6 +475,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     const items = [{ _id: 'a', reportId: 'r-a' }];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async (_limit: number, after?: string) =>
@@ -541,6 +553,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     let openDay: string | null | undefined = undefined; // the opening day's item: not filled yet
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
@@ -577,6 +591,8 @@ describe('the start-up version fill (review 2 #3)', () => {
     const issueWrites: Array<string | null> = [];
     const store = {
       settings: async () => ({ enabled: false, timeIst: '07:00' }),
+      // The flow is off in these tests: the tick looks once a day for late-scan alerts left open.
+      openAlerts: async () => [],
       run: async () => null,
       activeScanId: async () => null,
       itemsWithoutVersion: async () => [],
@@ -610,6 +626,83 @@ describe('the start-up version fill (review 2 #3)', () => {
       ['a', '13.7.0'],
       ['b', '13.7.0'],
     ]);
+  });
+});
+
+describe('the late-scan alert (item 4)', () => {
+  // 07:00 IST is 01:30 UTC.
+  it('puts the deadline at the scan time plus the hours, in India time', () => {
+    expect(stallDeadline('2026-12-10', '07:00', 3).toISOString()).toBe('2026-12-10T04:30:00.000Z');
+    expect(stallDeadline('2026-12-10', '22:30', 3).toISOString()).toBe('2026-12-10T20:00:00.000Z'); // 01:30 IST on 11 Dec
+  });
+
+  it("checks today's scan once its deadline is past, and yesterday's while a late deadline crosses midnight", () => {
+    // 09:59 IST: today's deadline (10:00) not reached, so yesterday's is still the one to check. The windows
+    // follow each other with no gap: each runs from one day's deadline to the next day's.
+    expect(stallDue(new Date('2026-12-10T04:29:00Z'), '07:00', 3)).toBe('2026-12-09');
+    expect(stallDue(new Date('2026-12-10T04:30:00Z'), '07:00', 3)).toBe('2026-12-10');
+    expect(stallDue(new Date('2026-12-11T01:00:00Z'), '07:00', 3)).toBe('2026-12-10'); // 06:30 IST next day
+    // Scan time 22:30 IST: the deadline is 01:30 IST the next day, and that day's own deadline is far off.
+    expect(stallDue(new Date('2026-12-10T21:00:00Z'), '22:30', 3)).toBe('2026-12-10'); // 02:30 IST on 11 Dec
+    // 00:30 IST on 11 Dec: 10 Dec's deadline (01:30 on 11 Dec) not reached, so 9 Dec's window is still open.
+    expect(stallDue(new Date('2026-12-10T19:00:00Z'), '22:30', 3)).toBe('2026-12-09');
+    // The widest case: at 00:30 IST on 12 Dec, with a 23:59 scan time and 23 or more hours, 11 Dec's deadline
+    // (late on 12 Dec) is not reached, so the open window is 10 Dec's: the day before yesterday.
+    expect(stallDue(new Date('2026-12-11T19:00:00Z'), '23:59', 23)).toBe('2026-12-10');
+    expect(stallDue(new Date('2026-12-11T19:00:00Z'), '23:59', 23.9)).toBe('2026-12-10');
+    // No gap anywhere: every minute of two days falls in exactly one day's window.
+    for (const [time, hours] of [['07:00', 3], ['22:30', 3], ['23:59', 23.9], ['00:00', 0.5]] as const) {
+      for (let minute = 0; minute < 2 * 24 * 60; minute++) {
+        expect(stallDue(new Date(Date.parse('2026-12-10T00:00:00Z') + minute * 60_000), time, hours)).not.toBeNull();
+      }
+    }
+  });
+
+  it('reads SCAN_ALERT_AFTER_HOURS, falling back to 3 with a warning for a bad value', () => {
+    expect(stallHoursFrom(undefined)).toEqual({ hours: 3, warning: null });
+    expect(stallHoursFrom(' ')).toEqual({ hours: 3, warning: null });
+    expect(stallHoursFrom('1.5')).toEqual({ hours: 1.5, warning: null });
+    for (const bad of ['0', '24', '-2', 'three']) expect(stallHoursFrom(bad)).toMatchObject({ hours: 3, warning: expect.stringContaining('SCAN_ALERT_AFTER_HOURS') });
+  });
+
+  it('says how far the scan got, or that it did not start, and how it ended', () => {
+    const stuck = {
+      scanId: '2026-12-10',
+      timeIst: '07:00',
+      hours: 3,
+      run: { total: 50, done: 20, failed: 2, waiting: 28, trigger: 'schedule' as const, startedAt: new Date('2026-12-10T01:30:00Z') },
+      oldestRunning: { url: 'https://www.guvi.in/', strategy: 'mobile', startedAt: new Date('2026-12-10T02:00:00Z'), leaseUntil: new Date('2026-12-10T02:10:00Z') },
+    };
+    expect(stallTitle(stuck)).toBe('Daily scan late: 2026-12-10 stuck at 22 of 50 items');
+    const body = stallBody(stuck, 'https://ui.test/');
+    expect(body).toContain('was not done by 2026-12-10 10:00 IST, 3 hours later');
+    // A run that started late is named by its own deadline (PR #25 review).
+    const late = { ...stuck, deadline: { at: new Date('2026-12-10T06:30:00Z'), from: 'start' as const } };
+    expect(stallBody(late, 'https://ui.test')).toContain('was not done by 2026-12-10 12:00 IST, 3 hours after it started.');
+    expect(stallBody({ ...late, deadline: { ...late.deadline, from: 'switchOn' as const } }, 'https://ui.test')).toContain('3 hours after the scan was switched on.');
+    expect(body).toContain('has 20 of 50 items done, 2 failed, 28 still queued or running');
+    expect(body).toContain('Running longest: https://www.guvi.in/ (mobile), since 2026-12-10 07:30 IST, lease until 2026-12-10 07:40 IST');
+    expect(body).toContain('- Daily scan view: https://ui.test/#/scan');
+    expect(body).toContain('The server cannot report its own downtime');
+    // Every daily item has its result and only second runs hold the scan open (review #6): not "stuck at 50 of 50".
+    const onSecondRuns = {
+      ...stuck,
+      run: { ...stuck.run, done: 48, failed: 2, waiting: 0, secondRuns: 1 },
+      oldestRunning: { ...stuck.oldestRunning, kind: 'confirm' as const },
+    };
+    expect(stallTitle(onSecondRuns)).toBe('Daily scan late: 2026-12-10 waiting on 1 second run');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('1 second run of a drop (same-day confirmation) still queued or running');
+    expect(stallBody(onSecondRuns, 'https://ui.test')).toContain('Running longest: https://www.guvi.in/ (mobile, second run)');
+    // Daily items still waiting too: the count of items stays the title.
+    expect(stallTitle({ ...onSecondRuns, run: { ...onSecondRuns.run, done: 40, waiting: 8 } })).toBe('Daily scan late: 2026-12-10 stuck at 42 of 50 items');
+    const none = { ...stuck, run: null, oldestRunning: null };
+    expect(stallTitle(none)).toBe('Daily scan late: 2026-12-10 did not start');
+    expect(stallBody(none, 'https://ui.test')).toContain('No scan was started that day');
+    expect(stallEndComment('2026-12-10', { status: 'done', finishedAt: new Date('2026-12-10T05:15:00Z'), done: 48, failed: 2 })).toBe(
+      'The scan for 2026-12-10 finished at 2026-12-10 10:45 IST: 48 done, 2 failed. Closing.',
+    );
+    expect(stallEndComment('2026-12-10', { status: 'stopped', finishedAt: null, done: 0, failed: 0 })).toContain('was stopped');
+    expect(stallEndComment('2026-12-10', null)).toBe("No scan ran for 2026-12-10. Closing; the next day's scan starts at its scan time.");
   });
 });
 
@@ -831,6 +924,35 @@ describe('the GitHub client', () => {
     const failure = await client.close(9).catch((error: Error) => error);
     expect(String(failure)).toContain('401 Bad credentials');
     expect(String(failure)).not.toContain('secret-token');
+  });
+
+  it('finds an open issue by its title, not a pull request or a closed one, lowest number first (PR #25 review)', async () => {
+    let asked = '';
+    const fetchImpl = (async (url: string) => {
+      asked = url;
+      return new Response(
+        JSON.stringify([
+          { number: 12, html_url: 'https://github.com/a/b/issues/12', title: 'Daily scan late: 2026-12-10 stuck at 1 of 2 items' },
+          { number: 9, html_url: 'https://github.com/a/b/pull/9', title: 'Daily scan late: 2026-12-10 fix', pull_request: {} },
+          { number: 11, html_url: 'https://github.com/a/b/issues/11', title: 'Daily scan late: 2026-12-10 did not start' },
+          { number: 8, html_url: 'https://github.com/a/b/issues/8', title: 'Daily scan late: 2026-12-1 did not start' },
+        ]),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl);
+    expect(await client.findOpen('Daily scan late: 2026-12-10 ', new Date('2026-12-09T18:30:00Z'))).toEqual({ number: 11, url: 'https://github.com/a/b/issues/11' });
+    expect(asked).toBe('https://api.github.com/repos/a/b/issues?state=open&since=2026-12-09T18%3A30%3A00.000Z&per_page=100');
+    expect(await client.findOpen('Daily scan late: 2026-12-11 ', new Date())).toBeNull();
+  });
+
+  it('gives up on a GitHub call with no answer, with an error that is not a refusal (PR #25 review)', async () => {
+    const fetchImpl = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))) as unknown as typeof fetch;
+    const client = new GitHubIssues('t', 'a/b', fetchImpl, { timeoutMs: 50 });
+    const failure = await client.open('t', 'b', []).catch((error: Error) => error);
+    expect(String(failure)).toContain('GitHub POST /issues: no answer in 0.05 s');
+    expect(failure).not.toBeInstanceOf(GitHubError);
   });
 });
 
