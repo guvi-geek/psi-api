@@ -29,7 +29,9 @@ export interface ScanAlert {
   scanId: string;
   /**
    * `opening`: claimed, the GitHub issue not opened yet, or its open failed. The claim is kept either way; once it is
-   * older than the lease, it is retaken, and the issue is looked for by title before another is opened.
+   * older than the lease, it is retaken, and the issue is looked for by title before another is opened. `closed` with
+   * no issue number: an alert that never opened, closed once its day no longer needed one. Like any closed alert, it
+   * ends that day's alerts: a later Retry of the day that hangs opens none (follow-up self-review #6).
    */
   state: 'opening' | 'open' | 'closed';
   claimedAt: Date;

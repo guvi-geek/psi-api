@@ -136,6 +136,8 @@ export class DailyScan {
   private stallLogged: string | null = null;
   /** The IST day the "alerts left open, flow off" line was logged, so it logs once a day. */
   private openAlertsLogged: string | null = null;
+  /** The IST day a failed lookup of each stale alert was last logged, so it logs once a day, not every 10 minutes. */
+  private staleLookupLogged = new Map<string, string>();
   /** A late-scan check still running (GitHub can be slow): a tick that finds one skips its own. */
   private checking = false;
   private timer: NodeJS.Timeout | null = null;
@@ -370,7 +372,10 @@ export class DailyScan {
     }
     if (issues) {
       // First, so the close loop below closes what this finds (PR #25 follow-up).
-      await this.settleStaleAlerts(issues, now, settings.timeIst, hours);
+      // Caught: an error here must not stop this minute's closes and opens (follow-up self-review #2).
+      await this.settleStaleAlerts(issues, now, settings.timeIst, hours).catch((error) =>
+        log.warn(`daily scan: settling late-scan alerts left opening failed: ${messageOf(error)}`),
+      );
       for (const alert of await store.openAlerts()) {
         const found = await store.run(alert.scanId);
         // A run with no items (made by older code while no page was on) is no scan, as the open check counts it: its
@@ -529,7 +534,9 @@ export class DailyScan {
    * check below returns before its retake, so nothing would look for that issue and it would stay open on GitHub. Each
    * such alert is retaken and looked for by title: the issue found is recorded, so the close loop closes it with its
    * comment; none found, the alert is closed with no issue. An alert whose day still needs one (its scan running, or
-   * its day's window not over with no scan) is left to the open check, which retakes it itself.
+   * its day's window not over with no scan) is skipped: on its due day with the scan on, the open check retakes it;
+   * otherwise (the scan switched off, or a run still going past its day's window) it waits here until its run ends,
+   * and its issue, if GitHub made one, stays open meanwhile, as the scan is still late (follow-up self-review #4).
    */
   private async settleStaleAlerts(issues: IssueClient, now: Date, timeIst: string, hours: number): Promise<void> {
     const { store, log } = this.options;
@@ -548,8 +555,12 @@ export class DailyScan {
       try {
         issue = await issues.findOpen(stallTitlePrefix(day), new Date(Date.parse(`${day}T00:00:00+05:30`)));
       } catch (error) {
-        // Not known whether one exists: the claim holds, and it is looked for again once the claim ends.
-        log.warn(`daily scan ${day}: could not look for a late-scan issue left by an earlier try: ${messageOf(error)}`);
+        // Not known whether one exists: the claim holds, and it is looked for again once the claim ends. Logged once a
+        // day per alert, not each time (follow-up self-review #5).
+        if (this.staleLookupLogged.get(day) !== istDate(now)) {
+          this.staleLookupLogged.set(day, istDate(now));
+          log.warn(`daily scan ${day}: could not look for a late-scan issue left by an earlier try: ${messageOf(error)}`);
+        }
         continue;
       }
       // Tried twice, as the other records; a failure only logs, and the claim brings it back in 10 minutes.
