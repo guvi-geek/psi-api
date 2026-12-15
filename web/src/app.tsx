@@ -22,7 +22,17 @@ function HealthBadge({ version }: { version: number }) {
     return () => window.removeEventListener('focus', onFocus);
   }, []);
   // Both only grow, so their sum changes whenever either does.
-  const { data, error } = useApi<Health>('/health', version + focused);
+  const asked = version + focused;
+  // The server answers no count while its first read of the day (or since start) is still on its way: ask once more
+  // shortly, so the badge does not stay "unavailable" until the next focus or run (code review 15 Dec #1).
+  const [askedAgainFor, setAskedAgainFor] = useState<number | null>(null);
+  const { data, error } = useApi<Health>('/health', asked * 2 + (askedAgainFor === asked ? 1 : 0));
+  const notRead = typeof data?.psiDailyQuota === 'number' && typeof data.psiCallsToday !== 'number';
+  useEffect(() => {
+    if (!notRead || askedAgainFor === asked) return;
+    const timer = setTimeout(() => setAskedAgainFor(asked), 2000);
+    return () => clearTimeout(timer);
+  }, [notRead, asked, askedAgainFor]);
   if (error) return <span className="badge badge-bad" title={error.message}>Server not responding</span>;
   if (!data) return <span className="badge">Connecting</span>;
   return (
