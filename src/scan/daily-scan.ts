@@ -468,8 +468,13 @@ export class DailyScan {
       }
       if (found) {
         const record = () => store.markAlertOpen(day, found.number, found.url, now);
-        await record().catch(() => record());
-        log.info(`daily scan ${day}: found late-scan issue #${found.number} from an earlier try, and recorded it`);
+        try {
+          await record().catch(() => record());
+          log.info(`daily scan ${day}: found late-scan issue #${found.number} from an earlier try, and recorded it`);
+        } catch (error) {
+          // The claim stays: once it ends, this issue is found again and recorded (item 4 code review, 15 Dec #2).
+          log.warn(`daily scan ${day}: found late-scan issue #${found.number} from an earlier try but could not record it (${messageOf(error)}); it is looked up and recorded in 10 minutes`);
+        }
         return;
       }
     }
@@ -795,12 +800,17 @@ export class DailyScan {
     let opened: { number: number; url: string; assigned?: boolean };
     // An open issue GitHub made for this page although its reply was lost (no answer in time, or a 5xx after the
     // write): recorded, instead of a second one (item 5 code review #1). If the lookup fails, the issue opens as before.
-    const earlier = issues.findOpen
+    const found = issues.findOpen
       ? await issues.findOpen(issueTitlePrefix(item.url, item.strategy), new Date(this.now().getTime() - 30 * 24 * 3600 * 1000)).catch((error) => {
           log.warn(`daily scan ${item.scanId}: could not look for an open issue for ${label}: ${messageOf(error)}`);
           return null;
         })
       : null;
+    // The title names the page by its path only: an issue already recorded for another page (the same path on
+    // another host) is that page's, not this one's (item 4 code review, 15 Dec #1).
+    const taken = found && (await store.openIssues()).some((issue) => issue.issueNumber === found.number && (issue.url !== item.url || issue.strategy !== item.strategy));
+    if (taken) log.info(`daily scan ${item.scanId}: open issue #${found.number} matches ${label} by title but is another page's; opening a new one`);
+    const earlier = taken ? null : found;
     try {
       opened = earlier ?? await issues.open(
         issueTitle(item.url, item.strategy, baseline, today),
