@@ -261,6 +261,23 @@ export class ScanStore {
     return findOne<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { projection: { _id: 0 } });
   }
 
+  /**
+   * The scan days around `date`, for stepping through past scans: the newest before it, the oldest
+   * after it (up to `today`), and the first day of all. Each is one read on the unique scanId index.
+   */
+  async neighbourDays(date: string, today: string): Promise<{ previous: string | null; next: string | null; first: string | null }> {
+    const one = async (filter: Filter<ScanRun>, order: 1 | -1) => {
+      const [run] = await find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, filter, { projection: { _id: 0, scanId: 1 }, sort: { scanId: order }, limit: 1 });
+      return run?.scanId ?? null;
+    };
+    const [previous, next, first] = await Promise.all([
+      one({ scanId: { $lt: date } }, -1),
+      one({ scanId: { $gt: date, $lte: today } }, 1),
+      one({}, 1),
+    ]);
+    return { previous, next, first };
+  }
+
   /** The newest scan up to today. */
   async latestRun(today: string): Promise<ScanRun | null> {
     const [run] = await find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $lte: today } }, { projection: { _id: 0 }, sort: { scanId: -1 }, limit: 1 });
@@ -659,6 +676,23 @@ export class ScanStore {
 
   openIssues(): Promise<PerfIssue[]> {
     return find<PerfIssue>(this.db, SCAN_COLLECTIONS.issues, { state: 'open' }, { projection: { url: 1, strategy: 1, issueNumber: 1, issueUrl: 1 } });
+  }
+
+  /**
+   * The issues that were open on the IST day `date`: opened by that day's scan or before, and not
+   * closed before that day began. One closed later that day still shows, as the day's view had it.
+   * With `closedAt`, so a caller can narrow it to the day's own scan.
+   */
+  issuesOnDay(date: string): Promise<PerfIssue[]> {
+    const dayStart = new Date(`${date}T00:00:00+05:30`);
+    return find<PerfIssue>(
+      this.db,
+      SCAN_COLLECTIONS.issues,
+      { openScanId: { $lte: date }, $or: [{ closedAt: null }, { closedAt: { $gte: dayStart } }] },
+      // Oldest first: a page with an issue closed that day and a new one opened that day shows the new
+      // one, which buildResults keeps as the last of the two (code review 1, #6).
+      { projection: { url: 1, strategy: 1, issueNumber: 1, issueUrl: 1, closedAt: 1 }, sort: { openedAt: 1, _id: 1 } },
+    );
   }
 
   async addIssue(issue: PerfIssue): Promise<void> {

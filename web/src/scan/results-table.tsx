@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { href } from '../router';
 import { scoreBand } from '../run';
 import { GROUP_INFO, ms, pathOf, usePaged, Pager, type Cell, type ScanState, type Group, type ResultRow } from './shared';
@@ -8,46 +8,73 @@ import { GROUP_INFO, ms, pathOf, usePaged, Pager, type Cell, type ScanState, typ
 /** A row's drops: a cell under its baseline today, or with an issue still open. */
 const dropsIn = (rows: ResultRow[]) => rows.filter((row) => [row.mobile, row.desktop].some((cell) => cell?.drop || cell?.issue)).length;
 
-/** The last scan, one tab per group as in Pages. A tab names how many of its pages show a drop. */
-export function Results({ data }: { data: ScanState }) {
+/**
+ * One scan day's results, one tab per group as in Pages. A tab names how many of its pages show a
+ * drop. `controls` sit beside the heading (the day picker, which names the day shown); `summary` is
+ * a line under it; `busy` dims the rows while another day loads, so the panel never flashes empty.
+ */
+export function Results({
+  results,
+  controls,
+  summary,
+  busy = false,
+  empty = 'No pages in the scan. Add them below.',
+}: {
+  results: ScanState['results'];
+  controls?: ReactNode;
+  summary?: ReactNode;
+  busy?: boolean;
+  /** What the panel says when it has no rows: no pages, no scan that day, or why it could not load. */
+  empty?: ReactNode;
+}) {
   const [tab, setTab] = useState<Group>('A');
-  if (data.results.length === 0) return <p className="empty">No pages in the scan. Add them below.</p>;
-  const rowsOf = (group: Group) => data.results.filter((row) => (row.group ?? 'A') === group);
+  const rowsOf = (group: Group) => results.filter((row) => (row.group ?? 'A') === group);
   return (
-    <div className="panel table-panel">
-      <h2 className="panel-title">Results{data.lastRun ? `, ${data.lastRun.scanId}` : ''}</h2>
-      <div className="tabs scan-group-tabs" role="tablist" aria-label="Result groups">
-        {(['A', 'B'] as const).map((group) => {
-          const rows = rowsOf(group);
-          const drops = dropsIn(rows);
-          return (
-            <button
-              key={group}
-              type="button"
-              role="tab"
-              id={`scan-results-tab-${group}`}
-              aria-selected={tab === group}
-              aria-controls="scan-results-panel"
-              className={`tab${tab === group ? ' is-on' : ''}`}
-              onClick={() => setTab(group)}
-            >
-              Group {group} · {GROUP_INFO[group].name}
-              <span className="scan-tab-count" title={`${rows.length} page${rows.length === 1 ? '' : 's'}`}>
-                {rows.length}
-              </span>
-              {drops > 0 && (
-                <span className="scan-tab-count scan-tab-alert" title={`${drops} page${drops === 1 ? '' : 's'} with a drop or an open issue`}>
-                  {drops} drop{drops === 1 ? '' : 's'}
-                </span>
-              )}
-            </button>
-          );
-        })}
+    <div className="panel table-panel scan-results">
+      <div className="scan-results-head">
+        <h2 className="panel-title">Results</h2>
+        {controls}
       </div>
-      <div id="scan-results-panel" role="tabpanel" aria-labelledby={`scan-results-tab-${tab}`}>
-        {/* A key per group: each tab keeps its own page number. */}
-        <ResultsTable key={tab} group={tab} rows={rowsOf(tab)} />
-      </div>
+      {summary}
+      {results.length === 0 ? (
+        <div className="scan-results-empty">{empty}</div>
+      ) : (
+        // Busy on the rows only: a busy panel would also hold back the status line in its heading row (code review 7).
+        <div className="scan-results-body" aria-busy={busy}>
+          <div className="tabs scan-group-tabs" role="tablist" aria-label="Result groups">
+            {(['A', 'B'] as const).map((group) => {
+              const rows = rowsOf(group);
+              const drops = dropsIn(rows);
+              return (
+                <button
+                  key={group}
+                  type="button"
+                  role="tab"
+                  id={`scan-results-tab-${group}`}
+                  aria-selected={tab === group}
+                  aria-controls="scan-results-panel"
+                  className={`tab${tab === group ? ' is-on' : ''}`}
+                  onClick={() => setTab(group)}
+                >
+                  Group {group} · {GROUP_INFO[group].name}
+                  <span className="scan-tab-count" title={`${rows.length} page${rows.length === 1 ? '' : 's'}`}>
+                    {rows.length}
+                  </span>
+                  {drops > 0 && (
+                    <span className="scan-tab-count scan-tab-alert" title={`${drops} page${drops === 1 ? '' : 's'} with a drop or an open issue`}>
+                      {drops} drop{drops === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div id="scan-results-panel" role="tabpanel" aria-labelledby={`scan-results-tab-${tab}`}>
+            {/* A key per group: each tab keeps its own page number. */}
+            <ResultsTable key={tab} group={tab} rows={rowsOf(tab)} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
