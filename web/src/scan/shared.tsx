@@ -29,7 +29,8 @@ export interface Cell {
   confirmStatus?: 'queued' | 'running' | 'done' | 'failed' | 'skipped' | null;
   reportId?: string | null;
   error?: string | null;
-  issue: { issueNumber: number; issueUrl: string } | null;
+  /** `closed`: a past day whose own scan closed this issue (GET /scan/day); the live view shows open issues only. */
+  issue: { issueNumber: number; issueUrl: string; closed?: boolean } | null;
 }
 
 export interface ScanState {

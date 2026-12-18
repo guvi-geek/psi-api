@@ -1385,7 +1385,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // While the issue still has its real close, 01:30 IST on the close day (20:00 UTC the day before): the
     // close day lists it, which a day start taken in UTC would not (code review 1, #7; kept by the
     // regression check of code review 6).
-    expect((await day(closeDay)).results[0].mobile.issue).toMatchObject({ issueNumber: 101 });
+    // The day's own scan closed it: shown as closed, not as open (code review 8, #3).
+    expect((await day(closeDay)).results[0].mobile.issue).toMatchObject({ issueNumber: 101, closed: true });
     // Then its close moved to 01:00 IST on the last day, after its midnight but before its scan started at
     // 01:30, as the day before's scan running late would close it: the last day's view leaves it out,
     // since its own scan never saw it open (code review 6, #2). The close day still shows it (below).
@@ -1403,13 +1404,22 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     const drop = await day(dropDay);
     expect(drop.days).toMatchObject({ previous: third });
     expect(drop.results[0].mobile).toMatchObject({ score: 70, drop: true, confirmStatus: 'done', issue: { issueNumber: 101 } });
-    // The issue still shows on the day that closed it, and no longer on the day after.
-    expect((await day(closeDay)).results[0].mobile.issue).toMatchObject({ issueNumber: 101 });
+    expect(drop.results[0].mobile.issue.closed).toBeUndefined();
+    // With its close moved past the close day's scan, the close day shows it open (it was, when that day's
+    // results were final), and the day after leaves it out.
+    const closeDayIssue = (await day(closeDay)).results[0].mobile.issue;
+    expect(closeDayIssue).toMatchObject({ issueNumber: 101 });
+    expect(closeDayIssue.closed).toBeUndefined();
     expect((await day(after)).results[0].mobile.issue).toBeNull();
 
     // A day with no scan: no run, no rows, and the scan days around it.
     const before = new Date(Date.parse(`${first}T00:00:00Z`) - DAY).toISOString().slice(0, 10);
     expect(await day(before)).toMatchObject({ run: null, results: [], days: { next: first } });
+    // A run with no items two days before (no page was on): no scan, so the days around it skip it (code review 8, #4).
+    const emptyDay = new Date(Date.parse(`${first}T00:00:00Z`) - 2 * DAY).toISOString().slice(0, 10);
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: emptyDay }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    expect((await day(before)).days.previous).not.toBe(emptyDay);
+    expect((await day(first)).days.previous).not.toBe(emptyDay);
     expect(await day(nextDay(after))).toMatchObject({ run: null, results: [], days: { previous: after, next: null } });
 
     // Not a real day.

@@ -5,8 +5,9 @@ import { GROUP_INFO, ms, pathOf, usePaged, Pager, type Cell, type ScanState, typ
 
 /** The results of the last scan: one tab per page group, one row per page, a cell per strategy. */
 
-/** A row's drops: a cell under its baseline today, or with an issue still open. */
-const dropsIn = (rows: ResultRow[]) => rows.filter((row) => [row.mobile, row.desktop].some((cell) => cell?.drop || cell?.issue)).length;
+/** A row's drops: a cell under its baseline today, or with an issue still open (not one that day closed). */
+const dropsIn = (rows: ResultRow[]) =>
+  rows.filter((row) => [row.mobile, row.desktop].some((cell) => cell?.drop || (cell?.issue && !cell.issue.closed))).length;
 
 /**
  * One scan day's results, one tab per group as in Pages. A tab names how many of its pages show a
@@ -15,12 +16,15 @@ const dropsIn = (rows: ResultRow[]) => rows.filter((row) => [row.mobile, row.des
  */
 export function Results({
   results,
+  rowsDay,
   controls,
   summary,
   busy = false,
   empty = 'No pages in the scan. Add them below.',
 }: {
   results: ScanState['results'];
+  /** The day the rows on screen belong to (a past day's view). When it changes, a group tab with no rows that day gives way to the other. */
+  rowsDay?: string;
   controls?: ReactNode;
   summary?: ReactNode;
   busy?: boolean;
@@ -29,6 +33,14 @@ export function Results({
 }) {
   const [tab, setTab] = useState<Group>('A');
   const rowsOf = (group: Group) => results.filter((row) => (row.group ?? 'A') === group);
+  // A new day's rows: Group B chosen on a day that had B pages, then a day with none, would show an empty
+  // table while A has rows (code review 8, #5). Checked once per day, so a tab picked by hand stays.
+  const [tabDay, setTabDay] = useState(rowsDay);
+  if (rowsDay !== tabDay) {
+    setTabDay(rowsDay);
+    const other: Group = tab === 'A' ? 'B' : 'A';
+    if (rowsOf(tab).length === 0 && rowsOf(other).length > 0) setTab(other);
+  }
   return (
     <div className="panel table-panel scan-results">
       <div className="scan-results-head">
@@ -129,8 +141,9 @@ const CELL_STATUS: Record<string, string> = { queued: 'Queued', running: 'Runnin
 function ResultCell({ cell }: { cell: Cell | null }) {
   if (!cell) return <span className="muted">—</span>;
   const issue = cell.issue && (
-    <a href={cell.issue.issueUrl} target="_blank" rel="noreferrer" className="badge badge-bad">
+    <a href={cell.issue.issueUrl} target="_blank" rel="noreferrer" className={`badge ${cell.issue.closed ? 'badge-good' : 'badge-bad'}`}>
       Issue #{cell.issue.issueNumber}
+      {cell.issue.closed ? ' closed' : ''}
     </a>
   );
   if (cell.status !== 'done') {
@@ -186,7 +199,7 @@ function ResultCell({ cell }: { cell: Cell | null }) {
 
 /** What a drop means for this cell: with an issue open, each failing day is compared with the issue's baseline. */
 function dropLabel(cell: Cell): string {
-  if (cell.issue) return 'Still under the issue baseline';
+  if (cell.issue && !cell.issue.closed) return 'Still under the issue baseline';
   if (cell.confirmed === true) return 'Drop confirmed';
   if (cell.confirmed === false) return 'Drop not confirmed';
   // The second run never got a result: no issue opens. Retry can run it again once the scan is over.

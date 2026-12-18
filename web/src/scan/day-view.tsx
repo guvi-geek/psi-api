@@ -23,6 +23,18 @@ const fullDay = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number(v
 /** How long the date field waits after the last key or arrow press before it opens the day. */
 const PICK_WAIT_MS = 600;
 
+/** The browser's IST date: the picker's today until the server's answer names it (code review 8, #2). */
+const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+
+/**
+ * Focus to give back when the picker swaps the view (the live view to a past day, or back), which
+ * builds a new picker: the control that had it, from which view, and when (code review 8, #1). The new
+ * picker focuses the same control, or the date field when that step has no scan, and only while the
+ * focus is lost: a press elsewhere meanwhile wins.
+ */
+let handoff: { to: 'earlier' | 'input' | 'later'; fromLive: boolean; at: number } | null = null;
+const HANDOFF_MS = 5000;
+
 /** A 14px chevron, drawn in the text colour so the step's hover and rest states colour it. */
 function Chevron({ back }: { back: boolean }) {
   return (
@@ -33,7 +45,7 @@ function Chevron({ back }: { back: boolean }) {
 }
 
 /** A step to the scan day before or after, or a resting arrow when there is none. */
-function Step({ to, today, label }: { to: string | null; today: string | null; label: 'earlier' | 'later' }) {
+function Step({ to, today, label, live }: { to: string | null; today: string; label: 'earlier' | 'later'; live: boolean }) {
   const glyph = <Chevron back={label === 'earlier'} />;
   if (!to) {
     return (
@@ -44,7 +56,14 @@ function Step({ to, today, label }: { to: string | null; today: string | null; l
     );
   }
   return (
-    <a className="button button-quiet button-compact scan-day-step" href={dayHref(to, today)} title={`${label[0]!.toUpperCase()}${label.slice(1)} scan: ${to}`}>
+    <a
+      className="button button-quiet button-compact scan-day-step"
+      href={dayHref(to, today)}
+      title={`${label[0]!.toUpperCase()}${label.slice(1)} scan: ${to}`}
+      onClick={() => {
+        if (live || dayHref(to, today) === href.scan()) handoff = { to: label, fromLive: live, at: Date.now() };
+      }}
+    >
       {glyph}
       <span className="visually-hidden">
         {label[0]!.toUpperCase()}
@@ -80,41 +99,71 @@ export function DayBar({
   // once the field has been still for PICK_WAIT_MS, which also covers a pick in the calendar.
   const [draft, setDraft] = useState(date);
   useEffect(() => setDraft(date), [date]);
+  // Today, also before the server's answer or after a failed one: picking today then opens the live
+  // view, not a read-only copy of today (code review 8, #2).
+  const now = today ?? istToday();
+  const navRef = useRef<HTMLElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const open = (value: string) => {
     if (!fullDay(value) || value === date) return;
-    const target = dayHref(value, today);
+    const target = dayHref(value, now);
     // Already open: today picked in the live view before today's scan has run, so the table still
     // shows the last scan. Put the field back on the day the table shows (code review 2, #2). Checked
     // by route, not by the hash's text: #/scan/ and #scan open the live view too (code review 3, #3).
-    if (live && target === href.scan()) setDraft(date);
-    else location.hash = target;
+    if (live && target === href.scan()) {
+      setDraft(date);
+      return;
+    }
+    // The view swaps: the field keeps the focus it has now (Enter, or the field still), never takes it
+    // back after a blur (code review 8, #1).
+    if ((live || target === href.scan()) && document.activeElement === inputRef.current) handoff = { to: 'input', fromLive: live, at: Date.now() };
+    location.hash = target;
   };
   useEffect(() => {
     if (draft === date) return;
     const timer = setTimeout(() => open(draft), PICK_WAIT_MS);
     return () => clearTimeout(timer);
-    // `open` reads only date and today; a new date resets the draft.
-  }, [draft, date]);
+    // `open` reads date, today and live; a new date resets the draft, and live never changes in one picker.
+  }, [draft, date, now]);
+  // The focus the picker in the other view had when it swapped the view (code review 8, #1).
+  useEffect(() => {
+    const given = handoff;
+    if (!given || given.fromLive === live) return;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (!lost || Date.now() - given.at > HANDOFF_MS) {
+      handoff = null;
+      return;
+    }
+    const [earlier, , later] = Array.from(navRef.current?.children ?? []);
+    const step = given.to === 'earlier' ? earlier : given.to === 'later' ? later : undefined;
+    if (step instanceof HTMLAnchorElement) step.focus();
+    // The field: asked for, or the step has no scan on the day now shown (once that day is known).
+    else if (given.to === 'input' || today !== null) inputRef.current?.focus();
+    else return;
+    handoff = null;
+  });
   // Whether the field is being left with Tab or Shift+Tab (set by the key, cleared by any press of the
   // pointer in the bar): leaving with the keyboard commits a typed day even onto a step, while a click
   // on a step or Latest goes where that control says (code review 6, #1).
   const tabbing = useRef(false);
   return (
     <nav
+      ref={navRef}
       className="scan-day-bar"
       aria-label="Scan days"
       onPointerDown={() => {
         tabbing.current = false;
       }}
     >
-      <Step to={previous} today={today} label="earlier" />
+      <Step to={previous} today={now} label="earlier" live={live} />
       <input
+        ref={inputRef}
         className="input scan-day-input"
         type="date"
         aria-label="Scan day"
         value={draft}
         min={first ?? undefined}
-        max={today ?? undefined}
+        max={now}
         // A cleared or half-typed date is empty or not a full day: nothing opens.
         onChange={(event) => setDraft(event.target.value)}
         onBlur={(event) => {
@@ -136,7 +185,7 @@ export function DayBar({
           if (event.key === 'Enter') open(draft);
         }}
       />
-      <Step to={next} today={today} label="later" />
+      <Step to={next} today={now} label="later" live={live} />
       {!live && (
         <a className="button button-quiet button-compact scan-day-latest" href={href.scan()}>
           Latest
@@ -176,6 +225,11 @@ export function PastDay({ date }: { date: string }) {
   const [version, setVersion] = useState(0);
   const day = useApi<DayState>(`/scan/day/${date}`, version);
   const data = day.data;
+  // The first scan day, kept across a failed load (which drops `data`), so the field keeps its min (code review 8, #2).
+  const [firstSeen, setFirstSeen] = useState<string | null>(null);
+  useEffect(() => {
+    if (data?.days.first) setFirstSeen(data.days.first);
+  }, [data]);
   // The day asked for, once it has arrived; until then the rows on screen are the last day's.
   const current = data && data.date === date ? data : null;
   // The last failure, with the day it was for. It stays on screen while Try again runs, so the button
@@ -208,7 +262,7 @@ export function PastDay({ date }: { date: string }) {
       // arrives, since the last day's neighbour on that side is not this day's (code review 4, #1).
       previous={current ? current.days.previous : data?.days.previous === date ? date : null}
       next={current ? current.days.next : data?.days.next === date ? date : null}
-      first={data?.days.first ?? null}
+      first={data?.days.first ?? firstSeen}
     />
   );
 
@@ -275,6 +329,7 @@ export function PastDay({ date }: { date: string }) {
     <Results
       // Rows stay only while they are the last day's and the next one is loading, never under an error.
       results={empty ? [] : (data?.results ?? [])}
+      rowsDay={data?.date}
       controls={
         <>
           {bar}

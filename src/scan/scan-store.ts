@@ -270,10 +270,11 @@ export class ScanStore {
       const [run] = await find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, filter, { projection: { _id: 0, scanId: 1 }, sort: { scanId: order }, limit: 1 });
       return run?.scanId ?? null;
     };
+    // A run with no items (no page was on) is no scan, as the scan itself treats it (code review 8, #4).
     const [previous, next, first] = await Promise.all([
-      one({ scanId: { $lt: date } }, -1),
-      one({ scanId: { $gt: date, $lte: today } }, 1),
-      one({}, 1),
+      one({ scanId: { $lt: date }, total: { $gt: 0 } }, -1),
+      one({ scanId: { $gt: date, $lte: today }, total: { $gt: 0 } }, 1),
+      one({ total: { $gt: 0 } }, 1),
     ]);
     return { previous, next, first };
   }

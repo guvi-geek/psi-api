@@ -46,14 +46,18 @@ export function isDay(value: string): boolean {
  */
 function buildResults(
   allItems: ScanItem[],
-  issues: Array<Pick<PerfIssue, 'url' | 'strategy' | 'issueNumber' | 'issueUrl'>>,
+  issues: Array<Pick<PerfIssue, 'url' | 'strategy' | 'issueNumber' | 'issueUrl'> & { closedAt?: Date | null }>,
   extraUrls: string[],
   pages: ScanPage[],
 ) {
   const items = allItems.filter((item) => item.kind === 'scan');
   const key = (url: string, strategy: string) => `${url} ${strategy}`;
   const confirmOf = new Map(allItems.filter((item) => item.kind === 'confirm').map((item) => [key(item.url, item.strategy), item]));
-  const issueOf = new Map(issues.map((issue) => [key(issue.url, issue.strategy), { issueNumber: issue.issueNumber, issueUrl: issue.issueUrl }]));
+  // An issue a past day's own scan closed is shown as closed, not as open (code review 8, #3). The live
+  // view reads open issues only, so it never sets `closed`.
+  const issueOf = new Map(
+    issues.map((issue) => [key(issue.url, issue.strategy), { issueNumber: issue.issueNumber, issueUrl: issue.issueUrl, ...(issue.closedAt ? { closed: true } : {}) }]),
+  );
   const itemOf = new Map(items.map((item) => [key(item.url, item.strategy), item]));
   const groupOf = new Map(pages.map((page) => [page.url, page.group]));
   const urls = new Set([...items.map((item) => item.url), ...extraUrls]);
@@ -67,7 +71,7 @@ function buildResults(
   return results;
 }
 
-/** Who made a change:Cloudflare Access's signed-in user on the live host, else "local". */
+/** Who made a change: Cloudflare Access's signed-in user on the live host, else "local". */
 export function changedBy(req: FastifyRequest): string {
   const header = req.headers['cf-access-authenticated-user-email'];
   const email = (Array.isArray(header) ? header[0] : header)?.trim();
@@ -171,7 +175,12 @@ export function registerScanRoutes(app: FastifyInstance, scan: DailyScan | null,
     // the day before's scan running late, is not this day's (code review 6, #2). A day's scan never starts
     // before its IST midnight, so this only narrows what issuesOnDay found.
     const startedAt = run ? new Date(run.startedAt).getTime() : null;
-    const issues = startedAt === null ? dayIssues : dayIssues.filter((issue) => !issue.closedAt || new Date(issue.closedAt).getTime() >= startedAt);
+    // Closed on this day only when closed by the end of its scan (or at all, while it still runs); one
+    // closed later was open when this day's results were final, and keeps no closedAt here (code review 8, #3).
+    const endedAt = run?.finishedAt ? new Date(run.finishedAt).getTime() : Number.POSITIVE_INFINITY;
+    const issues = (startedAt === null ? dayIssues : dayIssues.filter((issue) => !issue.closedAt || new Date(issue.closedAt).getTime() >= startedAt)).map(
+      (issue) => (issue.closedAt && new Date(issue.closedAt).getTime() > endedAt ? { ...issue, closedAt: null } : issue),
+    );
     // A run that is no longer running measures nothing more: an item it left mid-measurement (a crash,
     // then the next day's scan stopped the day) shows as skipped, not running for good (code review 5, #3).
     // A stopped run's queued items too: a Retry racing the next day's start leaves them queued under it,
