@@ -2011,6 +2011,10 @@ a.tab:hover {
     align-content: center;
     row-gap: 8px;
   }
+  /* As tall as the PSI call box, so the form does not move when it replaces "Connecting". */
+  .topbar-end {
+    min-height: 40px;
+  }
   .run-form {
     order: 3;
     flex-basis: 100%;

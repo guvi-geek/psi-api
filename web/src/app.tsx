@@ -11,18 +11,31 @@ import { Sidebar } from './sidebar';
 import { useApi } from './use-api';
 
 /**
- * `version` changes when a run finishes, so the PSI call count is read again then; so does coming back to the tab,
- * as the daily scan's calls change it without a run here (code review #3).
+ * `version` changes when a run finishes, so the PSI call count is read again then. It is also read again when you
+ * come back to the tab and every minute while the tab is visible, as the daily scan's and other servers' calls change
+ * it without a run here, and the day changes at midnight (code review #3; code review 19 Dec, nit 6).
  */
 function HealthBadge({ version }: { version: number }) {
-  const [focused, setFocused] = useState(0);
+  const [refreshes, setRefreshes] = useState(0);
   useEffect(() => {
-    const onFocus = () => setFocused((count) => count + 1);
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    // Coming back to a tab fires both visibilitychange and focus: one read for the two.
+    let last = 0;
+    const ask = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 1000) return;
+      last = Date.now();
+      setRefreshes((count) => count + 1);
+    };
+    const timer = setInterval(ask, 60_000);
+    window.addEventListener('focus', ask);
+    document.addEventListener('visibilitychange', ask);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', ask);
+      document.removeEventListener('visibilitychange', ask);
+    };
   }, []);
   // Both only grow, so their sum changes whenever either does.
-  const asked = version + focused;
+  const asked = version + refreshes;
   // The server answers no count while its first read of the day (or since start) is still on its way: ask once more
   // shortly, so the badge does not stay "unavailable" until the next focus or run (code review 15 Dec #1).
   const [askedAgainFor, setAskedAgainFor] = useState<number | null>(null);
@@ -56,7 +69,7 @@ function PsiCallsToday({ health }: { health: Health }) {
   if (typeof health.psiDailyQuota !== 'number') return null;
   if (typeof calls !== 'number') {
     return (
-      <span className="badge badge-warn psi-calls" title="The server counts its PSI calls, but has not read today's count yet. It is read again when you come back to this tab or a run finishes.">
+      <span className="badge badge-warn psi-calls" title="The server counts its PSI calls, but has not read today's count yet: it is still loading, or the database could not be read (the server log says which). It is read again every minute while this tab is open, when you come back to it, or when a run finishes.">
         <span className="badge-lines">
           <span>PSI calls today:</span>
           <span>unavailable</span>
@@ -67,7 +80,7 @@ function PsiCallsToday({ health }: { health: Health }) {
   return (
     <span
       className="badge psi-calls"
-      title="PSI requests the servers on this database sent since midnight India time, retries included, but not a 429 refusal or a network error before Google answered (such a request usually never reached Google); the CLI's calls are not counted. Read again when you come back to this tab or a run finishes. Google's daily quota resets at midnight Pacific time (13:30 India time in winter, 12:30 in summer), so near the quota this count is a guide, not Google's own figure."
+      title="PSI requests the servers on this database sent since midnight India time, retries included, but not a 429 refusal or a network error before Google answered (such a request usually never reached Google); the CLI's calls are not counted. Read again every minute while this tab is open, when you come back to it, or when a run finishes. Google's daily quota resets at midnight Pacific time (13:30 India time in winter, 12:30 in summer), so near the quota this count is a guide, not Google's own figure."
     >
       <span className="badge-lines">
         <span>PSI calls today:</span>
