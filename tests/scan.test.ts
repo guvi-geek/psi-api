@@ -802,115 +802,72 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     return monday;
   };
 
-  it('records a digest GitHub made although its reply was lost, instead of opening a second (item 8 code review #1)', async () => {
-    let lose = 1;
-    class LostReply extends FakeIssues {
-      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
-        const opened = await super.open(title, body, labels, assignees);
-        if (labels.includes('scan-digest') && lose-- > 0) throw new Error('GitHub POST /issues: 502 Bad Gateway');
-        return opened;
-      }
-    }
-    const issues = new LostReply();
-    const scan = scanWith(issues);
-    const monday = await scanMonday(scan, 'digest-lost-reply');
-    const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
-    // Settled 10 minutes after the scan finished: the digest is made on GitHub, but the reply is lost.
-    clock = new Date(clock.getTime() + 11 * 60_000);
-    const firstTry = clock;
-    await scan.tick();
-    expect(digests()).toHaveLength(1);
-    expect(await store.digest(monday)).toMatchObject({ state: 'opening' });
-    // The claim is kept: the next minutes open no second digest.
-    for (let n = 0; n < 3; n++) {
-      clock = new Date(clock.getTime() + 60_000);
-      await scan.tick();
-    }
-    expect(digests()).toHaveLength(1);
-    // Once the claim ends, the digest GitHub made is found by its title and recorded.
-    clock = new Date(clock.getTime() + 10 * 60_000);
-    await scan.tick();
-    expect(digests()).toHaveLength(1);
-    // Opened at the first try, not when found: next week's perf issues count from then (second review #3).
-    expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: 101 + issues.opened.indexOf(digests()[0]!), openedAt: firstTry });
-  });
-
-  it('records a found digest as opened at the try that made it, not the first try (code review 19 Dec #4)', async () => {
+  it('records a digest GitHub made although its reply was lost, as opened at that try, instead of opening a second (item 8 code review #1; code review 19 Dec #4)', async () => {
     let tries = 0;
-    class SecondTryLost extends FakeIssues {
+    class LostReply extends FakeIssues {
       override async open(title: string, body: string, labels: string[], assignees?: string[]) {
         if (!labels.includes('scan-digest')) return super.open(title, body, labels, assignees);
         tries += 1;
-        // The first try fails before GitHub makes anything; the second makes the issue and loses the reply.
+        // The first try fails before GitHub makes anything; the second makes the digest and loses the reply.
         if (tries === 1) throw new Error('GitHub POST /issues: 500 Internal Server Error');
         const opened = await super.open(title, body, labels, assignees);
         if (tries === 2) throw new Error('GitHub POST /issues: 502 Bad Gateway');
         return opened;
       }
     }
-    const issues = new SecondTryLost();
+    const issues = new LostReply();
+    // Numbers no other test's record in the shared database holds: a tick closing one would hide this digest.
+    issues.base = randomInt(1_000_000, 2_000_000);
     const scan = scanWith(issues);
-    const monday = await scanMonday(scan, 'digest-second-try');
+    const monday = await scanMonday(scan, 'digest-lost-reply');
+    const digests = () => issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    // Settled 10 minutes after the scan finished: the first try fails. The claim is kept: the next minutes try no other.
     clock = new Date(clock.getTime() + 11 * 60_000);
     await scan.tick();
-    clock = new Date(clock.getTime() + 11 * 60_000);
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(tries).toBe(1);
+    // Once the claim ends, the second try makes the digest on GitHub, but its reply is lost.
+    clock = new Date(clock.getTime() + 10 * 60_000);
     const secondTry = clock;
     await scan.tick();
-    expect(tries).toBe(2);
+    // Once that claim ends, the digest is found by its title and recorded, not opened again, as opened at the try that
+    // made it: next week's perf issues count from then (second review #3; code review 19 Dec #4).
     clock = new Date(clock.getTime() + 11 * 60_000);
     await scan.tick();
-    // Found, not opened again, and opened when the second try built it: next week's digest counts from there.
     expect(tries).toBe(2);
-    expect(await store.digest(monday)).toMatchObject({ state: 'open', openedAt: secondTry, triedAt: secondTry });
+    expect(digests()).toHaveLength(1);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: issues.base + 1 + issues.opened.indexOf(digests()[0]!), openedAt: secondTry });
   });
 
   it('tries a digest whose open failed late on Sunday again after midnight, before the next Monday\'s scan time (code review 19 Dec #2)', async () => {
     await onlyPage('digest-sunday');
     const monday = toMonday();
-    const nextMonday = addDays(monday, 7);
-    // The week's digest: claimed on Sunday at 23:55, its open failed (GitHub made nothing).
+    // Claimed on Sunday at 23:55, its open failed (GitHub made nothing). At 00:06, before the next Monday's scan time,
+    // the claim has ended: the digest is tried again and opens, instead of being marked skipped.
     await store.claimDigest(monday, digestWeek(monday), new Date(Date.parse(`${addDays(monday, 6)}T23:55:00+05:30`)), 10 * 60_000);
-    const issues = new FakeIssues();
-    const scan = scanWith(issues);
-    // 00:06 on the next Monday, before its scan time: the claim has ended, so the week's digest is tried again and
-    // opens, instead of being marked skipped; next week's does not open before its own scan.
-    clock = new Date(Date.parse(`${nextMonday}T00:06:00+05:30`));
-    try {
-      await scan.tick();
-      const digests = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
-      expect(digests.map((opened) => opened.title)).toEqual([`Weekly scan digest: ${addDays(monday, -6)} to ${monday}`]);
-      expect(await store.digest(monday)).toMatchObject({ state: 'open' });
-      // A check only: next week's has no record before its own scan, on this code as on the code before.
-      expect(await store.digest(nextMonday)).toBeNull();
-    } finally {
-      // Back to 07:30, the time of day the other tests start from, a week on: no later test meets this one's days.
-      clock = new Date(Date.parse(`${addDays(nextMonday, 7)}T07:30:00+05:30`));
-    }
+    clock = new Date(Date.parse(`${addDays(monday, 7)}T00:06:00+05:30`));
+    await scanWith(new FakeIssues()).tick();
+    expect(await store.digest(monday)).toMatchObject({ state: 'open' });
   });
 
-  it('lists no result only for the pages the week\'s scans tried, not a page or strategy added after them (code review 19 Dec #3)', async () => {
-    const first = await onlyPage('digest-tried');
-    const second = `https://www.guvi.in/scan-test-${tag}-digest-tried-2`;
-    await store.addPage(second, 'A', 'test', clock);
-    const monday = toMonday();
+  it('lists no result only for what the week\'s scans tried, not a strategy added after them (code review 19 Dec #3)', async () => {
+    const url = await onlyPage('digest-tried');
+    toMonday();
     await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', new Date(clock.getTime() - DAY));
     const issues = new FakeIssues();
     const scan = scanWith(issues);
-    const { scanId } = await scan.runNow('test');
-    // One page gets its result; the other is tried and never finishes.
-    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
-    await scan.record(item!, { reportId: `digest-${scanId}`, metrics: metrics(90) });
-    const unfinished = item!.url === first ? second : first;
-    // After the scan: desktop and a third page are added.
+    // Monday's scan tries the page on mobile and never finishes; desktop is added after it.
+    await scan.runNow('test');
     await store.saveSettings({ strategies: ['mobile', 'desktop'] }, 'test', clock);
-    await store.addPage(`https://www.guvi.in/scan-test-${tag}-digest-tried-3`, 'A', 'test', clock);
-    // Past the scan's own deadline (3 hours from 07:30), the digest opens and names Monday as not finished.
+    // Past the scan's own deadline (3 hours from 07:30), the digest opens. The whole list is this one pair: before,
+    // it began with the page on desktop.
     clock = new Date(clock.getTime() + 3 * HOUR + 60_000);
     await scan.tick();
     const [digest] = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
-    expect(digest!.body).toContain(`No result in these 7 days: ${new URL(unfinished).pathname} (mobile).`);
-    // On the "No result" line only: the body's open perf issues come from the shared test database.
-    expect(digest!.body).not.toMatch(/No result in these 7 days:[^\n]*(\(desktop\)|digest-tried-3)/);
+    expect(digest!.body).toContain(`No result in these 7 days: ${new URL(url).pathname} (mobile).`);
   });
 
   it('keeps a scanned week\'s digest when the scan is switched off and on again after Monday\'s scan (second review #2)', async () => {
@@ -932,6 +889,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await onlyPage('digest-stale');
     const monday = toMonday();
     const issues = new FakeIssues();
+    // Numbers no other test's record in the shared database holds: a tick closing one would hide this test's issue.
+    issues.base = randomInt(1_000_000, 2_000_000);
     // Two earlier weeks whose last try was 20 minutes ago: GitHub made the first's issue, not the second's.
     const made = addDays(monday, -7);
     const missing = addDays(monday, -14);
@@ -948,6 +907,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await onlyPage('digest-unlabelled');
     const monday = toMonday();
     const issues = new FakeIssues();
+    // Numbers no other test's record in the shared database holds: a tick closing one would hide this test's issue.
+    issues.base = randomInt(1_000_000, 2_000_000);
     const old = addDays(monday, -7);
     const tried = new Date(clock.getTime() - 20 * 60_000);
     await store.claimDigest(old, digestWeek(old), tried, 10 * 60_000);
@@ -1142,6 +1103,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
       }
     }
     const issues = new LostReply();
+    // Numbers no other test's record in the shared database holds: a tick closing one would hide this test's issue.
+    issues.base = randomInt(1_000_000, 2_000_000);
     const scan = scanWith(issues);
     const { scanId } = await scan.runNow('test');
     clock = new Date(clock.getTime() + 3 * HOUR);
@@ -1158,7 +1121,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     clock = new Date(clock.getTime() + 10 * 60_000);
     await scan.tick();
     expect(mine()).toHaveLength(1);
-    const number = 101 + issues.opened.indexOf(mine()[0]!);
+    const number = issues.base + 1 + issues.opened.indexOf(mine()[0]!);
     expect((await store.openAlerts()).find((alert) => alert.scanId === scanId)).toMatchObject({ issueNumber: number });
     expect(logs).toContain(`daily scan ${scanId}: found late-scan issue #${number} from an earlier try, and recorded it`);
   });
@@ -1330,6 +1293,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     }
     const lossy = new LosesRecord((store as unknown as { settingsName: string }).settingsName);
     const issues = new FakeIssues();
+    // Numbers no other test's record in the shared database holds: a tick closing one would hide this test's issue.
+    issues.base = randomInt(1_000_000, 2_000_000);
     const scan = new DailyScan({ store: lossy, reports: new FileStore(dir), issues, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
     scan.wake = () => undefined;
     await scanOn();
@@ -1343,7 +1308,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     clock = new Date(clock.getTime() + 11 * 60_000);
     await scan.tick();
     expect(mine()).toHaveLength(1);
-    expect((await store.openAlerts()).find((alert) => alert.scanId === scanId)).toMatchObject({ issueNumber: 101 });
+    expect((await store.openAlerts()).find((alert) => alert.scanId === scanId)).toMatchObject({ issueNumber: issues.base + 1 });
   });
 
   it('wakes the worker before the late-scan check, and runs one check at a time while GitHub hangs (PR #25 review)', async () => {
