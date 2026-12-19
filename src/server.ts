@@ -473,7 +473,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return reply.status(status).send({ error: toErrorPayload(error) });
   });
 
-  app.get('/health', async () => ({
+  // Each open tab asks every minute: kept out of the info log, so it does not bury the scan's and the retries' lines.
+  app.get('/health', { logLevel: 'warn' }, async () => ({
     status: 'ok',
     uptimeSeconds: Math.round(process.uptime()),
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),

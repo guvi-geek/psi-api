@@ -44,7 +44,7 @@ export interface RunnerOptions {
   source?: 'scan';
   targets?: Targets;
   onRetry?: (info: RetryInfo) => void;
-  /** Called once for each HTTP request sent to PSI, retries included (see runPsiCall's onCall). */
+  /** Called once for each request sent to PSI that may have used quota, retries included (see runPsiCall's onCall). */
   onPsiCall?: () => void;
   onRunFinished?: (info: {
     run: number;

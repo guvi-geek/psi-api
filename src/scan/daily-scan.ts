@@ -78,7 +78,7 @@ export interface DailyScanOptions {
   now?: () => Date;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
-  /** Called once for each HTTP request sent to PSI (item 7: the server's daily count). */
+  /** Called once for each request sent to PSI that may have used quota (item 7: the server's daily count). */
   onPsiCall?: () => void;
   /** This process's lease token. */
   owner?: string;

@@ -206,4 +206,33 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     await broken.refresh();
     expect(broken.today()).toBeNull();
   });
+
+  it('counts a run end to end: POST /report on the server, the day in MongoDB, then /health (self-review 69a08f0 #1)', async () => {
+    clock = new Date(clock.getTime() + 2 * DAY);
+    const dir = await mkdtemp(path.join(tmpdir(), 'psi-api-psi-calls-e2e-'));
+    const warnings: string[] = [];
+    // The server's own wiring and a real counter; only Google is faked.
+    const counter = new PsiCallCounter({ warn: (message) => warnings.push(message), now: () => clock });
+    let sent = 0;
+    const fetchImpl = (async () => {
+      sent += 1;
+      const raw = JSON.parse(JSON.stringify(ALL));
+      raw.lighthouseResult.fetchTime = `2026-11-27T11:00:0${sent}.000Z`;
+      return new Response(JSON.stringify(raw), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    const app = buildServer({ store: new FileStore(dir), fetchImpl, sleepImpl: async () => {}, psiCalls: counter, psiDailyQuota: 40_000 });
+    try {
+      // A page no other test here measures: the server's report cache is shared by every server in this file.
+      const measured = await app.inject({ method: 'POST', url: '/report', payload: { url: 'https://www.guvi.in/courses/', runs: 3, save: false } });
+      expect(measured.statusCode).toBe(200);
+      expect(sent).toBe(3);
+      // The counts are written in the background: the day's document reaches 3, then /health shows it.
+      await vi.waitFor(async () => expect(await counter.calls()).toBe(3), { timeout: 10_000, interval: 100 });
+      await vi.waitFor(async () => expect((await app.inject({ method: 'GET', url: '/health' })).json()).toMatchObject({ psiCallsToday: 3, psiDailyQuota: 40_000 }), { timeout: 10_000, interval: 100 });
+      expect(warnings).toEqual([]);
+    } finally {
+      await app.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
