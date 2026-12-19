@@ -143,6 +143,24 @@ a:hover {
   flex-direction: column;
   line-height: 1.25;
 }
+/* The PSI call count: a small box like the run form beside it (its height, panel, hairline and corners), no dot. */
+.topbar .psi-calls {
+  height: 40px;
+  padding: 0 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.badge.psi-calls::before {
+  display: none;
+}
+.psi-calls .badge-lines > :first-child {
+  font-size: 11px;
+}
+.psi-calls:not(.badge-warn) .badge-lines > :last-child {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 
 .sidebar {
   grid-area: side;
