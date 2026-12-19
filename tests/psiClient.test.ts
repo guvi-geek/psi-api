@@ -147,6 +147,48 @@ describe('runPsiCall', () => {
     expect(delays).toEqual([750, 1500]);
   });
 
+  it('calls onCall once for each request sent, retries included, and never fails on it (item 7)', async () => {
+    let sent = 0;
+    const fetchImpl = (async () => {
+      sent += 1;
+      return sent < 3 ? fakeResponse(PSI_ERROR_BODY, { status: 503 }) : fakeResponse(fixtureRaw);
+    }) as unknown as typeof fetch;
+    let counted = 0;
+    await runPsiCall({ url: 'https://example.com', fetchImpl, sleepImpl: noSleep, randomImpl: fixedRandom, onCall: () => (counted += 1) });
+    expect(sent).toBe(3);
+    expect(counted).toBe(3);
+    // A hook that throws: the call still returns its result.
+    const result = await runPsiCall({
+      url: 'https://example.com',
+      fetchImpl: (async () => fakeResponse(fixtureRaw)) as unknown as typeof fetch,
+      sleepImpl: noSleep,
+      onCall: () => {
+        throw new Error('count failed');
+      },
+    });
+    expect(result.attempts).toBe(1);
+  });
+
+  it('does not count a 429 or a request that never reached Google, and counts one that timed out (code review 19 Dec #1)', async () => {
+    let sent = 0;
+    const fetchImpl = (async () => {
+      sent += 1;
+      if (sent === 1) return fakeResponse(PSI_ERROR_BODY, { status: 429 });
+      if (sent === 2) throw new TypeError('fetch failed');
+      return fakeResponse(fixtureRaw);
+    }) as unknown as typeof fetch;
+    let counted = 0;
+    await runPsiCall({ url: 'https://example.com', fetchImpl, sleepImpl: noSleep, randomImpl: fixedRandom, onCall: () => (counted += 1) });
+    expect(sent).toBe(3);
+    expect(counted).toBe(1);
+    // Timed out: it may have reached Google.
+    const hangs = ((_input: string, init?: { signal?: AbortSignal }) =>
+      new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))))) as unknown as typeof fetch;
+    let timedOut = 0;
+    await expect(runPsiCall({ url: 'https://example.com', fetchImpl: hangs, sleepImpl: noSleep, timeoutMs: 5, maxAttempts: 2, onCall: () => (timedOut += 1) })).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(timedOut).toBe(2);
+  });
+
   it('retries 5xx responses', async () => {
     let calls = 0;
     const fetchImpl = (async () => {

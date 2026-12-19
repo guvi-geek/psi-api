@@ -132,10 +132,34 @@ a:hover {
   align-items: center;
   gap: 12px;
 }
-/* In the bar the API key status is a quiet dot and a word, not a pill. */
+/* In the bar the status badges are a quiet dot and a few words, not pills. */
 .topbar .badge {
   padding: 0;
   border: 0;
+}
+/* A badge in two lines (the PSI call count: its label, the count under it), narrow beside the run form. */
+.badge-lines {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+/* The PSI call count: a small box like the run form beside it (its height, panel, hairline and corners), no dot. */
+.topbar .psi-calls {
+  height: 40px;
+  padding: 0 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.badge.psi-calls::before {
+  display: none;
+}
+.psi-calls .badge-lines > :first-child {
+  font-size: 11px;
+}
+.psi-calls:not(.badge-warn) .badge-lines > :last-child {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .sidebar {
@@ -1973,6 +1997,28 @@ a.tab:hover {
 @media (max-width: 1100px) {
   .details-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Below 1100 px the run form's cells and the badges beside it no longer fit in one row, and the form would cover the
+   badges, so the form takes a second row of the top bar. The list stays beside the workspace until 860 px. */
+@media (max-width: 1100px) {
+  :root {
+    --topbar: 104px;
+  }
+  .topbar {
+    flex-wrap: wrap;
+    align-content: center;
+    row-gap: 8px;
+  }
+  /* As tall as the PSI call box, so the form does not move when it replaces "Connecting". */
+  .topbar-end {
+    min-height: 40px;
+  }
+  .run-form {
+    order: 3;
+    flex-basis: 100%;
+    max-width: none;
   }
 }
 

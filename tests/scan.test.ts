@@ -1304,8 +1304,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
       };
       return new Response(JSON.stringify(raw), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof fetch;
-    const scan = new DailyScan({ store, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl: notFound, sleepImpl: async () => {} });
+    let counted = 0;
+    const scan = new DailyScan({ store, reports: new FileStore(dir), issues: null, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl: notFound, sleepImpl: async () => {}, onPsiCall: () => counted++ });
+    const sent = calls;
     await expect(scan.measure({ url: 'https://www.guvi.in/zen-class/', strategy: 'mobile' })).rejects.toThrow(/Stopped after the first run: the page returned 404/);
+    // The scan counts each PSI request it sends (item 7).
+    expect(counted).toBe(calls - sent);
 
     // In a scan, a 404 page fails at once: no second try, so no second error-page report (fifth review #2).
     await onlyPage('not-found');

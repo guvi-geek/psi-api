@@ -36,6 +36,7 @@ import { issueClientFromEnv } from './scan/github.js';
 import { registerScanRoutes } from './scan/routes.js';
 import { stallHoursFrom } from './scan/rules.js';
 import { SCAN_INDEXES, ScanStore } from './scan/scan-store.js';
+import { DEFAULT_PSI_DAILY_QUOTA, PSI_CALLS_REFRESH_MS, PsiCallCounter, psiDailyQuotaFromEnv } from './psi-calls.js';
 
 loadEnv();
 
@@ -184,6 +185,10 @@ export interface ServerOptions {
   /** The daily scan (#20). Without it, the /scan routes answer 503 with `scanOffReason`. */
   scan?: DailyScan | null;
   scanOffReason?: string;
+  /** Counts the server's PSI requests a day (item 7). Without it, /health says null. */
+  psiCalls?: PsiCallCounter | null;
+  /** The daily PSI quota /health names beside the count, with a counter only. Defaults to DEFAULT_PSI_DAILY_QUOTA. */
+  psiDailyQuota?: number;
 }
 
 /** The live UI, for report links in perf issues; PSI_PUBLIC_URL overrides it. */
@@ -255,6 +260,7 @@ async function produceReport(
     store: serverOptions.store,
     fetchImpl: serverOptions.fetchImpl,
     sleepImpl: serverOptions.sleepImpl,
+    onPsiCall: serverOptions.psiCalls ? () => serverOptions.psiCalls!.count() : undefined,
     onRetry: ({ reason, attempt, maxAttempts, delayMs }) => {
       log.warn({ reason, attempt, maxAttempts, delayMs }, 'psi retry');
     },
@@ -459,7 +465,8 @@ const notFound = (reportId: string) => ({
 
 export function buildServer(options: ServerOptions): FastifyInstance {
   const { store } = options;
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
+  const logLevel = process.env.LOG_LEVEL ?? 'info';
+  const app = Fastify({ logger: { level: logLevel } });
 
   app.setErrorHandler((error, _req, reply) => {
     const status = statusForError(error);
@@ -467,12 +474,19 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return reply.status(status).send({ error: toErrorPayload(error) });
   });
 
-  app.get('/health', async () => ({
+  // Each open tab asks every minute: kept out of the info log, so it does not bury the scan's and the retries' lines.
+  // Logged again when LOG_LEVEL asks for debug or trace (code review at 305588d, #7).
+  app.get('/health', logLevel === 'info' ? { logLevel: 'warn' } : {}, async () => ({
     status: 'ok',
     uptimeSeconds: Math.round(process.uptime()),
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),
     cacheEntries: reportCache.size,
     activeJobs: [...jobs.values()].filter((job) => job.status === 'running').length,
+    // Today's PSI requests (India day), from every process on this database, kept in memory and read again in the
+    // background each minute: /health never waits on MongoDB. Null until it has been read. A server that does not
+    // count (no counter) gives null for both, so the UI tells "not counted" (no quota) from "not read yet" (a quota).
+    psiCallsToday: options.psiCalls ? options.psiCalls.today() : null,
+    psiDailyQuota: options.psiCalls ? (options.psiDailyQuota ?? DEFAULT_PSI_DAILY_QUOTA) : null,
   }));
 
   const reportHandler = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -711,6 +725,15 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
         issuesError = error instanceof Error ? error.message : String(error);
       }
       const stallHours = stallHoursFrom(process.env.SCAN_ALERT_AFTER_HOURS);
+      // A bad PSI_DAILY_QUOTA uses the default; its warning is logged once the server is up.
+      const quota = psiDailyQuotaFromEnv(process.env);
+      // Called only once the server runs, after `app` exists.
+      const psiCalls = new PsiCallCounter({ warn: (message) => app.log.warn(message) });
+      // Today's count read once at start, so the first /health has it.
+      void psiCalls.refresh();
+      // And every minute: other servers on the database count too, and /health only starts a read when it is asked
+      // (code review 19 Dec #4). refresh() never rejects.
+      setInterval(() => void psiCalls.refresh(), PSI_CALLS_REFRESH_MS).unref();
       const scan = scanOff
         ? null
         : new DailyScan({
@@ -722,9 +745,11 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
             publicUrl: process.env.PSI_PUBLIC_URL?.trim() || DEFAULT_PUBLIC_URL,
             log: { info: (message) => app.log.info(message), warn: (message) => app.log.warn(message) },
             stallAfterHours: stallHours.hours,
+            onPsiCall: () => psiCalls.count(),
           });
       if (stallHours.warning) console.warn(`psi-api: ${stallHours.warning}`);
-      const app = buildServer({ store, scan, scanOffReason });
+      const app = buildServer({ store, scan, scanOffReason, psiCalls, psiDailyQuota: quota.value });
+      if (quota.warning) app.log.warn(quota.warning);
 
       if (!process.env.PSI_API_KEY) {
         app.log.warn(

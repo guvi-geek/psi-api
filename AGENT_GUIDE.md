@@ -916,8 +916,11 @@ Returns the same shape as 5.2, with `headline` and `targets` from a fresh 10-run
 ### 5.6 `GET /health`
 
 ```json
-{ "status": "ok", "uptimeSeconds": 42, "apiKeyConfigured": true, "cacheEntries": 1, "activeJobs": 0 }
+{ "status": "ok", "uptimeSeconds": 42, "apiKeyConfigured": true, "cacheEntries": 1, "activeJobs": 0,
+  "psiCallsToday": 1240, "psiDailyQuota": 25000 }
 ```
+
+`psiCallsToday` is today's PSI requests (India day) from every server on the database, `null` until read; `psiDailyQuota` is `PSI_DAILY_QUOTA` (default 25,000), shown only. See README, `GET /health`.
 
 ### 5.7 CLI — baseline, then a free re-filter
 

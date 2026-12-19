@@ -78,6 +78,8 @@ export interface DailyScanOptions {
   now?: () => Date;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
+  /** Called once for each request sent to PSI that may have used quota (item 7: the server's daily count). */
+  onPsiCall?: () => void;
   /** This process's lease token. */
   owner?: string;
   /** Hours after the scan time by which the scan should be done; past them a late scan opens an alert issue. Default STALL_AFTER_HOURS. */
@@ -747,6 +749,7 @@ export class DailyScan {
       sleepImpl: this.options.sleepImpl,
       // Kept out of the report list by default: the scan view links each one.
       source: 'scan',
+      onPsiCall: this.options.onPsiCall,
     });
     // A page that returned 404 or could not be reached is measured once and stops: its numbers describe
     // an error page, so they must not enter the baseline or open a speed-drop issue.

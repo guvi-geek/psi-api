@@ -116,6 +116,13 @@ export interface PsiCallOptions {
    */
   cacheBustIdImpl?: () => string;
   onRetry?: (info: RetryInfo) => void;
+  /**
+   * Called once for each request that may have used quota, retries included: one Google answered with anything but
+   * a 429, or one that timed out or was cancelled after it was sent. Not a 429 (a refusal uses no quota) or a network
+   * error before Google answered, which usually means the request never reached Google (code review 19 Dec #1). The
+   * UI server counts them (item 7); the CLI passes nothing. A hook that throws never fails the call.
+   */
+  onCall?: () => void;
   /** Aborts the whole call including retries. */
   signal?: AbortSignal;
 }
@@ -211,6 +218,7 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
     cacheBust = true,
     cacheBustIdImpl = defaultCacheBustId,
     onRetry,
+    onCall,
     signal,
   } = options;
 
@@ -232,6 +240,14 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
   }
 
   let lastError: PsiError | null = null;
+  // Counting is not the measurement: a hook that throws never stops one.
+  const count = () => {
+    try {
+      onCall?.();
+    } catch {
+      // Nothing to do: the call goes on.
+    }
+  };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (signal?.aborted) {
@@ -245,9 +261,12 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
 
     let response: Response;
     let body: unknown;
+    let answered = false;
 
     try {
       response = await fetchImpl(endpoint, { signal: controller.signal });
+      answered = true;
+      if (response.status !== 429) count();
 
       if (!response.ok) {
         body = await response.json().catch(() => null);
@@ -273,6 +292,10 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
       if (error instanceof PsiError) throw error;
 
       const isAbort = controller.signal.aborted;
+      // Timed out or cancelled before Google answered: it may have reached Google, so it counts. A network error
+      // usually means it never did, so it does not: a connection reset after Google got the request is missed, and a
+      // dropped connection that hangs until the timeout is counted.
+      if (isAbort && !answered) count();
       if (signal?.aborted) {
         throw new PsiError('ABORTED', 'PSI call aborted');
       }

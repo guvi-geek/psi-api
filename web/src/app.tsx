@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { type Health, type Targets } from './api';
 import { href, useRoute, type Route } from './router';
 import { ReportView } from './report-view';
@@ -10,15 +10,84 @@ import { ScanView } from './scan-view';
 import { Sidebar } from './sidebar';
 import { useApi } from './use-api';
 
-function HealthBadge() {
-  const { data, error } = useApi<Health>('/health');
+/**
+ * `version` changes when a run finishes, so the PSI call count is read again then. It is also read again when you
+ * come back to the tab and every minute while the tab is visible, as the daily scan's and other servers' calls change
+ * it without a run here, and the day changes at midnight (code review #3; code review 19 Dec, nit 6).
+ */
+function HealthBadge({ version }: { version: number }) {
+  const [refreshes, setRefreshes] = useState(0);
+  useEffect(() => {
+    // Coming back to a tab fires both visibilitychange and focus: one read for the two.
+    let last = 0;
+    const ask = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 1000) return;
+      last = Date.now();
+      setRefreshes((count) => count + 1);
+    };
+    const timer = setInterval(ask, 60_000);
+    window.addEventListener('focus', ask);
+    document.addEventListener('visibilitychange', ask);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', ask);
+      document.removeEventListener('visibilitychange', ask);
+    };
+  }, []);
+  // Both only grow, so their sum changes whenever either does.
+  const asked = version + refreshes;
+  // The server answers no count while its first read of the day (or since start) is still on its way: ask once more
+  // shortly, so the badge does not stay "unavailable" until the next focus or run (code review 15 Dec #1).
+  const [askedAgainFor, setAskedAgainFor] = useState<number | null>(null);
+  const { data, error } = useApi<Health>('/health', asked * 2 + (askedAgainFor === asked ? 1 : 0));
+  const notRead = typeof data?.psiDailyQuota === 'number' && typeof data.psiCallsToday !== 'number';
+  useEffect(() => {
+    if (!notRead || askedAgainFor === asked) return;
+    const timer = setTimeout(() => setAskedAgainFor(asked), 2000);
+    return () => clearTimeout(timer);
+  }, [notRead, asked, askedAgainFor]);
   if (error) return <span className="badge badge-bad" title={error.message}>Server not responding</span>;
   if (!data) return <span className="badge">Connecting</span>;
-  return data.apiKeyConfigured ? (
-    <span className="badge badge-good">API key set</span>
-  ) : (
-    <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
-      No API key
+  return (
+    <>
+      <PsiCallsToday health={data} />
+      {!data.apiKeyConfigured && (
+        <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
+          No API key
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * Today's PSI requests against the daily quota (item 7). Nothing from a server that does not count them
+ * (no quota in /health); "unavailable" when it counts but could not read the count in time.
+ */
+function PsiCallsToday({ health }: { health: Health }) {
+  const calls = health.psiCallsToday;
+  if (typeof health.psiDailyQuota !== 'number') return null;
+  if (typeof calls !== 'number') {
+    return (
+      <span className="badge badge-warn psi-calls" title="The server counts its PSI calls, but has not read today's count yet: it is still loading, or the database could not be read (the server log says which). It is read again every minute while this tab is open, when you come back to it, or when a run finishes.">
+        <span className="badge-lines">
+          <span>PSI calls today:</span>
+          <span>unavailable</span>
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span
+      className="badge psi-calls"
+      title="PSI requests the servers on this database sent since midnight India time, retries included, but not a 429 refusal or a network error before Google answered (such a request usually never reached Google); the CLI's calls are not counted. Read again every minute while this tab is open, when you come back to it, or when a run finishes. Google's daily quota resets at midnight Pacific time (13:30 India time in winter, 12:30 in summer), so near the quota this count is a guide, not Google's own figure."
+    >
+      <span className="badge-lines">
+        <span>PSI calls today:</span>
+        <span>
+          {calls.toLocaleString('en-US')} of {health.psiDailyQuota.toLocaleString('en-US')}
+        </span>
+      </span>
     </span>
   );
 }
@@ -107,7 +176,7 @@ function Shell({ route }: { route?: Route }) {
         </a>
         <RunForm />
         <div className="topbar-end">
-          <HealthBadge />
+          <HealthBadge version={reportsVersion} />
         </div>
       </header>
       <Sidebar activeId={route?.name === 'report' ? route.reportId : undefined} version={reportsVersion} scanActive={route?.name === 'scan'} />
