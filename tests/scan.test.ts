@@ -1355,6 +1355,124 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.openIssue(url, 'mobile')).toBeNull();
   });
 
+  it('shows one past scan day by date, with the issue open that day, and steps to the days around it', async () => {
+    const url = await onlyPage('by-date');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const first = await scanDay(scan, 0, 90);
+    const second = await scanDay(scan, 1, 91);
+    const third = await scanDay(scan, 1, 89);
+    const dropDay = await scanDay(scan, 1, 70, 72);
+    await scanDay(scan, 1, 86);
+    // The second good day closes the issue, at 01:30 IST: before 05:30 IST, so the close falls on the UTC day
+    // before, and a day start taken in UTC would drop the issue from its own day (code review 1, #7).
+    clock = new Date(clock.getTime() + DAY - 6 * 60 * 60 * 1000);
+    const closeDay = await scanDay(scan, 0, 88);
+    expect(issues.closed).toEqual([101]);
+    const after = await scanDay(scan, 1, 90);
+    // A page turned on after these days: no past day lists it (code review 1, #7).
+    await store.addPage(`${url}-later`, 'A', 'test', clock);
+    // The page moves to group B after these days: they keep it in A, the group they measured it in (code review 5, #2).
+    const page = (await store.pages()).find((entry) => entry.url === url)!;
+    await store.updatePage(String(page._id), { group: 'B' }, 'test', clock);
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const day = async (date: string) => {
+      const response = await app.inject({ method: 'GET', url: `/scan/day/${date}` });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    // While the issue still has its real close, 01:30 IST on the close day (20:00 UTC the day before): the
+    // close day lists it, which a day start taken in UTC would not (code review 1, #7; kept by the
+    // regression check of code review 6).
+    // The day's own scan closed it: shown as closed, not as open (code review 8, #3).
+    expect((await day(closeDay)).results[0].mobile.issue).toMatchObject({ issueNumber: 101, closed: true });
+    // Then its close moved to 01:00 IST on the last day, after its midnight but before its scan started at
+    // 01:30, as the day before's scan running late would close it: the last day's view leaves it out,
+    // since its own scan never saw it open (code review 6, #2). The close day still shows it (below).
+    const lastStart = new Date((await store.run(after))!.startedAt);
+    await update('PSI-API-test', SCAN_COLLECTIONS.issues, { url, strategy: 'mobile', issueNumber: 101 }, { closedAt: new Date(lastStart.getTime() - 30 * 60 * 1000) });
+
+    // A day before the issue: its own scores and report, no issue, and the next scan day.
+    const one = await day(first);
+    expect(one).toMatchObject({ date: first, today: after, run: { scanId: first, status: 'done', total: 1, done: 1, failed: 0 } });
+    expect(one.days.next).toBe(second);
+    expect(one.results).toEqual([expect.objectContaining({ url, group: 'A', desktop: null })]);
+    expect(one.results[0].mobile).toMatchObject({ status: 'done', score: 90, reportId: `scan-${first}`, issue: null });
+
+    // The drop day: confirmed by its second run, with the issue that day opened.
+    const drop = await day(dropDay);
+    expect(drop.days).toMatchObject({ previous: third });
+    expect(drop.results[0].mobile).toMatchObject({ score: 70, drop: true, confirmStatus: 'done', issue: { issueNumber: 101 } });
+    expect(drop.results[0].mobile.issue.closed).toBeUndefined();
+    // With its close moved past the close day's scan, the close day shows it open (it was, when that day's
+    // results were final), and the day after leaves it out.
+    const closeDayIssue = (await day(closeDay)).results[0].mobile.issue;
+    expect(closeDayIssue).toMatchObject({ issueNumber: 101 });
+    expect(closeDayIssue.closed).toBeUndefined();
+    expect((await day(after)).results[0].mobile.issue).toBeNull();
+
+    // A day with no scan: no run, no rows, and the scan days around it.
+    const before = new Date(Date.parse(`${first}T00:00:00Z`) - DAY).toISOString().slice(0, 10);
+    expect(await day(before)).toMatchObject({ run: null, results: [], days: { next: first } });
+    // A run with no items two days before (no page was on): no scan, so the days around it skip it (code review 8, #4).
+    const emptyDay = new Date(Date.parse(`${first}T00:00:00Z`) - 2 * DAY).toISOString().slice(0, 10);
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: emptyDay }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    expect((await day(before)).days.previous).not.toBe(emptyDay);
+    expect((await day(first)).days.previous).not.toBe(emptyDay);
+    expect(await day(nextDay(after))).toMatchObject({ run: null, results: [], days: { previous: after, next: null } });
+
+    // Not a real day.
+    for (const bad of ['2026-02-30', '2026-1-01', 'today']) {
+      const response = await app.inject({ method: 'GET', url: `/scan/day/${bad}` });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe('BAD_DATE');
+    }
+
+    // The live view names the scan day before the one it shows, also on a day whose scan has not run
+    // yet: it then shows the last scan, and its day picker names that day (code review #2).
+    expect((await app.inject({ method: 'GET', url: '/scan' })).json().days).toMatchObject({ previous: closeDay });
+    clock = new Date(clock.getTime() + DAY);
+    expect((await app.inject({ method: 'GET', url: '/scan' })).json()).toMatchObject({ today: nextDay(after), lastRun: { scanId: after }, days: { previous: closeDay } });
+    await app.close();
+  });
+
+  it("counts a past day's done and failed from its items while it runs, not the run's stored totals (code review 2, #1)", async () => {
+    const urls = [await onlyPage('day-counts')];
+    // Three pages: one measured, one cut off mid-measurement, one never claimed (still queued).
+    for (const n of [2, 3]) {
+      urls.push(`https://www.guvi.in/scan-test-${tag}-day-counts-${n}`);
+      await store.addPage(urls[urls.length - 1]!, 'A', 'test', clock);
+    }
+    const scan = scanWith(null, `day-counts-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    // One of the two items measured; the other still queued, so the run is still running.
+    const item = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+    await scan.record(item, { reportId: `counts-${scanId}`, metrics: metrics(90) });
+    // The other mid-measurement, as a crash would leave it.
+    const cut = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+    const waiting = urls.find((url) => url !== item.url && url !== cut.url)!;
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', done: 0 });
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const day = (await app.inject({ method: 'GET', url: `/scan/day/${scanId}` })).json();
+    expect(day.run).toMatchObject({ status: 'running', total: 3, done: 1, failed: 0 });
+    const cellOf = (answer: { results: Array<{ url: string; mobile: { status: string } }> }, url: string) => answer.results.find((row) => row.url === url)!.mobile.status;
+    expect(cellOf(day, cut.url)).toBe('running');
+    expect(cellOf(day, waiting)).toBe('queued');
+    // The next day's scan stops this one: the item it left mid-measurement shows as skipped, not running
+    // for good (code review 5, #3). Stored as it was.
+    await update('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'stopped', finishedAt: clock });
+    const stopped = (await app.inject({ method: 'GET', url: `/scan/day/${scanId}` })).json();
+    expect(stopped.run).toMatchObject({ status: 'stopped', done: 1 });
+    expect(cellOf(stopped, cut.url)).toBe('skipped');
+    expect(cellOf(stopped, item.url)).toBe('done');
+    // Queued under a stopped run, no worker will serve it: skipped too (code review 6, #5).
+    expect(cellOf(stopped, waiting)).toBe('skipped');
+    expect((await store.items(scanId)).find((entry) => entry.url === cut.url)!.status).toBe('running');
+    await app.close();
+  });
+
   it('counts good days only when they follow each other (code review #5)', async () => {
     const url = await onlyPage('in-a-row');
     const issues = new FakeIssues();

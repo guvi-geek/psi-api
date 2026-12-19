@@ -994,6 +994,7 @@ describe('the scan routes without the scan', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({ error: { code: 'SCAN_OFF', message: 'The daily scan is off: run npm run db:indexes.' } });
     expect((await app.inject({ method: 'POST', url: '/scan/run', payload: {} })).statusCode).toBe(503);
+    expect((await app.inject({ method: 'GET', url: '/scan/day/2026-12-10' })).statusCode).toBe(503);
     expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
     await app.close();
   });

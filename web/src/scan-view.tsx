@@ -8,6 +8,7 @@ import { LastScan } from './scan/last-scan';
 import { Pages } from './scan/pages-panel';
 import { Results } from './scan/results-table';
 import { Settings } from './scan/settings-panel';
+import { DayBar, PastDay } from './scan/day-view';
 
 /**
  * The daily scan (#20): its settings and on/off switch, the last scan, one row of
@@ -17,7 +18,20 @@ import { Settings } from './scan/settings-panel';
 
 const REFRESH_MS = 20_000;
 
-export function ScanView() {
+/** `date`: one past scan day, read only. Missing: the live view of the last scan. */
+export function ScanView({ date }: { date?: string }) {
+  if (date) {
+    return (
+      <section className="page page-wide scan">
+        <h1 className="page-title">Daily scan</h1>
+        <PastDay date={date} />
+      </section>
+    );
+  }
+  return <LiveScan />;
+}
+
+function LiveScan() {
   const [version, setVersion] = useState(0);
   const refresh = () => setVersion((value) => value + 1);
   const scan = useApi<ScanState>('/scan', version);
@@ -92,7 +106,11 @@ export function ScanView() {
               onRetry={() => act(() => api('/scan/retry', { method: 'POST', body: '{}' }))}
             />
           </div>
-          <Results data={data} />
+          <Results
+            results={data.results}
+            // The picker names the day the table shows: the last scan's, which is yesterday's until today's starts.
+            controls={<DayBar date={data.lastRun?.scanId ?? data.today} today={data.today} previous={data.days?.previous ?? null} next={null} first={data.days?.first ?? null} live />}
+          />
         </>
       )}
       <Pages

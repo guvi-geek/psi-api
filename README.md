@@ -1244,7 +1244,8 @@ The server scans the key marketing pages once a day, mobile first, then desktop,
 
 | Route | |
 | --- | --- |
-| `GET /scan` | Settings, whether the issue flow is on, the last scan, and one row per page with its mobile and desktop results and open issue. |
+| `GET /scan` | Settings, whether the issue flow is on, the last scan, and one row per page with its mobile and desktop results and open issue. `days`: the scan day before the one shown (`previous`) and the first scan day (`first`), for the day picker. |
+| `GET /scan/day/:date` | One scan day, read only (`date` as `YYYY-MM-DD`, an IST day): `{ date, today, run, results, days }`. `run` is `null` on a day with no scan; `days` gives the scan days before and after it and the first. The rows are that day's items in the groups it measured them in, with the issues open when its scan ran (one it closed has `closed: true`). 400 `BAD_DATE` for a date that is not a real day. |
 | `PUT /scan/settings` | `{ "enabled"?, "timeIst"?: "HH:MM", "strategies"?: ["mobile","desktop"] }`. |
 | `POST /scan/run` | Run now: 202, or 409 `SCAN_EXISTS` when today's scan already ran, or `NO_ACTIVE_PAGES` when no page is on. |
 | `POST /scan/retry` | Retry today's failed or unfinished items: 202 `{ scanId, items }`, or 409 `NO_SCAN_TODAY`, `SCAN_RUNNING` or `NOTHING_TO_RETRY`. `GET /scan` gives the count as `retryable`. |
