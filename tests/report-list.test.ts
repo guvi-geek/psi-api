@@ -5,15 +5,16 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
 import { saveReport } from '../src/storage.js';
 import { buildServer } from '../src/server.js';
-import { FileStore, idPrefix, matchesList, SearchTooSlowError } from '../src/report-store.js';
+import { FileStore, idPrefix, matchesList, namesReportId, SearchTooSlowError } from '../src/report-store.js';
 import { listFilter, missingIndexes, REQUIRED_INDEXES } from '../src/db/mongo-store.js';
 import { reportsPath } from '../web/src/run.js';
+import { main } from '../src/cli.js';
 import { makeReport } from './helpers.js';
 
 // Seven reports, one a minute, on two pages of one site and one of another.
@@ -134,9 +135,14 @@ describe('GET /reports, a page at a time', () => {
     // An id inside another id's text does not count: only the start.
     expect(matchesList({ reportId: 'x-2026-11-27T10', url: 'https://x.test/' }, { q: '2026-11-27' })).toBe(false);
     // The MongoDB filter: the start of the id, case-sensitive, so the reportId index serves it.
+    // Without `scans`, the filter also leaves out the daily scan's reports (item 5), except for a search
+    // shaped like a report id, which finds its report either way (review #9).
+    const noScans = { 'summary.source': { $ne: 'scan' } };
     expect(listFilter({ q: '2026-11-27t10', before: 'z' })).toEqual({ reportId: { $lt: 'z', $regex: '^2026-11-27T10' } });
+    expect(listFilter({ before: 'z' })).toEqual({ reportId: { $lt: 'z' }, ...noScans });
     const text = { $regex: 'a\\.b', $options: 'i' };
-    expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }] });
+    expect(listFilter({ q: 'a.b' })).toEqual({ $or: [{ url: text }, { reportId: text }], ...noScans });
+    expect(listFilter({ q: 'a.b', scans: true })).toEqual({ $or: [{ url: text }, { reportId: text }] });
   });
 
   it('refuses a limit out of range', async () => {
@@ -155,6 +161,87 @@ describe('the sidebar asks for one page', () => {
   it('builds the request path', () => {
     expect(reportsPath()).toBe('/reports?limit=50');
     expect(reportsPath({ q: 'zen class', before: IDS[2] })).toBe(`/reports?limit=50&before=${IDS[2]}&q=zen+class`);
+    expect(reportsPath({ scans: true })).toBe('/reports?limit=50&scans=1');
+    expect(reportsPath({ scans: false })).toBe('/reports?limit=50');
+  });
+});
+
+describe('daily scan reports in the report list (item 5)', () => {
+  const MANUAL = '2026-12-10T10-00-00Z-mobile-000001';
+  const SCAN = '2026-12-10T10-01-00Z-mobile-000002';
+  let scanDir: string;
+  let server: FastifyInstance;
+
+  beforeAll(async () => {
+    scanDir = await mkdtemp(path.join(tmpdir(), 'psi-api-scan-reports-'));
+    // Each report keeps its runs' own address, so a rebuild (/reanalyze) writes it back to the same place.
+    for (const [reportId, source] of [[MANUAL, undefined], [SCAN, 'scan']] as const) {
+      const runs = [makeReport({ fetchTime: reportId })];
+      const report = applyTargets(aggregateReports(runs, { reportId, runsRequested: 1 }));
+      await saveReport({ ...report, ...(source ? { source } : {}) }, runs, scanDir);
+    }
+    server = buildServer({ store: new FileStore(scanDir) });
+    await server.ready();
+  });
+
+  afterAll(async () => {
+    await server.close();
+    await rm(scanDir, { recursive: true, force: true });
+  });
+
+  it('leaves them out by default and shows them with scans=1, tagged in the list entry', async () => {
+    const plain = (await server.inject({ method: 'GET', url: '/reports' })).json();
+    expect(ids(plain)).toEqual([MANUAL]);
+    const all = (await server.inject({ method: 'GET', url: '/reports?scans=1' })).json();
+    expect(ids(all)).toEqual([SCAN, MANUAL]);
+    expect(all.reports[0]).toMatchObject({ reportId: SCAN, source: 'scan' });
+    expect(all.reports[1]).not.toHaveProperty('source');
+    expect((await server.inject({ method: 'GET', url: '/reports?scans=yes' })).statusCode).toBe(400);
+    // A search shaped like a report id finds scan reports without the toggle (review #9): a pasted id, or a
+    // date prefix both ids share. A page or text search still leaves them out.
+    expect(ids((await server.inject({ method: 'GET', url: `/reports?q=${SCAN}` })).json())).toEqual([SCAN]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=2026-12-10t10' })).json())).toEqual([SCAN, MANUAL]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=mobile' })).json())).toEqual([MANUAL]);
+    // The report itself still opens by its id (the Daily scan view links it).
+    expect((await server.inject({ method: 'GET', url: `/report/${SCAN}` })).statusCode).toBe(200);
+  });
+
+  it('keeps a scan report one when /reanalyze rebuilds every report, and the sweep reaches it', async () => {
+    const swept = (await server.inject({ method: 'POST', url: '/reanalyze', payload: { all: true, save: true } })).json();
+    expect(swept.reanalyzed.map((row: { reportId: string }) => row.reportId).sort()).toEqual([MANUAL, SCAN]);
+    expect(ids((await server.inject({ method: 'GET', url: '/reports' })).json())).toEqual([MANUAL]);
+    expect(await new FileStore(scanDir).loadReport(SCAN)).toMatchObject({ source: 'scan' });
+  });
+
+  it('keeps a scan report one when the CLI rebuilds it (code review #8)', async () => {
+    const before = process.env.PSI_DATA_DIR;
+    process.env.PSI_DATA_DIR = scanDir;
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      expect(await main(['--reanalyze'])).toBe(0);
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      if (before === undefined) delete process.env.PSI_DATA_DIR;
+      else process.env.PSI_DATA_DIR = before;
+    }
+    expect(await new FileStore(scanDir).loadReport(SCAN)).toMatchObject({ source: 'scan' });
+    expect(ids((await server.inject({ method: 'GET', url: '/reports' })).json())).toEqual([MANUAL]);
+  });
+
+  it('counts only a search past the date as naming a report id, so a date search keeps scan reports hidden (code review #7)', async () => {
+    expect(namesReportId('2026-12-10')).toBe(false);
+    expect(namesReportId('2026-12-10t')).toBe(false);
+    expect(namesReportId('2026-12-10t1')).toBe(true);
+    expect(namesReportId(SCAN)).toBe(true);
+    expect(namesReportId('mobile')).toBe(false);
+    expect(namesReportId(undefined)).toBe(false);
+    // A day's date finds that day's hand-measured report only; its time finds the scan report too.
+    expect(ids((await server.inject({ method: 'GET', url: '/reports?q=2026-12-10' })).json())).toEqual([MANUAL]);
+    expect(ids((await server.inject({ method: 'GET', url: `/reports?q=${SCAN}` })).json())).toEqual([SCAN]);
+    expect(listFilter({ q: '2026-12-10' })).toMatchObject({ 'summary.source': { $ne: 'scan' } });
+    expect(listFilter({ q: '2026-12-10t10' })).not.toHaveProperty(['summary.source']);
   });
 });
 

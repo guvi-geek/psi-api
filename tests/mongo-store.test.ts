@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { aggregateReports } from '../src/aggregate.js';
 import { applyTargets } from '../src/targets.js';
-import { closeMongo, connectMongo, count, findOne, getDBName, indexesOf, isNamespaceNotFound, update } from '../src/db/mongo.js';
+import { closeMongo, connectMongo, count, find, findOne, getDBName, indexesOf, isNamespaceNotFound, update } from '../src/db/mongo.js';
 import { COLLECTIONS, fillMissingSummaries, listFilter, MongoStore } from '../src/db/mongo-store.js';
 import { buildServer } from '../src/server.js';
 import { makeReport } from './helpers.js';
@@ -196,6 +196,79 @@ describe.skipIf(!hasMongo)('MongoStore on the dev MongoDB', () => {
     expect(await store.loadCategories('abc def')).toBeNull();
     const { report, runs } = storedReport(freshId());
     await expect(store.saveReport({ ...report, reportId: '../x' }, runs)).rejects.toThrow(/invalid reportId/);
+  });
+
+  it('keeps daily scan reports out of the list, tags old ones once, and keeps the tag through a rewrite (item 5)', async () => {
+    // Whether the list (no search) would show this report: the list's own filter, narrowed to its id. A search
+    // by the id itself would not do: a search shaped like an id finds scan reports on purpose (review #9).
+    const listed = async (reportId: string, scans: boolean) =>
+      (await find<{ reportId: string }>(getDBName(), COLLECTIONS.summaries, { ...listFilter({ scans }), reportId })).map((doc) => doc.reportId);
+    // Tagged at save: left out by default, listed with scans, and tagged in the list entry.
+    const tagged = freshId();
+    const saved = storedReport(tagged);
+    await store.saveReport({ ...saved.report, source: 'scan' }, saved.runs);
+    expect(await listed(tagged, false)).toEqual([]);
+    expect(await listed(tagged, true)).toEqual([tagged]);
+    expect((await store.listSummaries({ q: tagged, scans: true }))[0]).toMatchObject({ source: 'scan' });
+    // Its id pasted into the search finds it without `scans` (review #9).
+    expect((await store.listSummaries({ q: tagged })).map((summary) => summary.reportId)).toEqual([tagged]);
+    // Saved before tagging existed: listed until "Tag old scan reports" tags it, once.
+    const old = freshId();
+    const oldReport = storedReport(old);
+    await store.saveReport(oldReport.report, oldReport.runs);
+    expect(await listed(old, false)).toEqual([old]);
+    expect(await store.tagScanReports([old, tagged])).toBe(1);
+    expect(await listed(old, false)).toEqual([]);
+    expect(await store.tagScanReports([old, tagged])).toBe(0);
+    // A rewrite (reanalyze) from a report that does not carry the tag keeps it, so the report stays out.
+    await store.updateReport(oldReport.report);
+    expect(await listed(old, false)).toEqual([]);
+    expect(await store.loadReport(old)).toMatchObject({ source: 'scan' });
+    // A report measured by hand is untouched by all of it.
+    const manual = freshId();
+    const manualReport = storedReport(manual);
+    await store.saveReport(manualReport.report, manualReport.runs);
+    expect(await listed(manual, false)).toEqual([manual]);
+  });
+
+  it('tags an old scan report that has no list entry, so the entry rebuilt later stays out of the list (code review #1)', async () => {
+    const db = getDBName();
+    const listed = async (reportId: string) =>
+      (await find<{ reportId: string }>(db, COLLECTIONS.summaries, { ...listFilter({}), reportId })).map((doc) => doc.reportId);
+    // A scan report saved before tagging existed whose list entry failed to write: in reports only.
+    const source = freshId();
+    const saved = storedReport(source);
+    await store.saveReport(saved.report, saved.runs);
+    const { _id, ...fields } = (await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: source }))!;
+    const unlisted = freshId('desktop');
+    const text = JSON.stringify({ ...JSON.parse(fields.report as string), reportId: unlisted });
+    await update(db, COLLECTIONS.reports, { reportId: unlisted }, { ...fields, reportId: unlisted, report: text, summary: { ...(fields.summary as object), reportId: unlisted } }, { upsert: true });
+    // No list entry to tag: none counted, but the report itself is tagged.
+    expect(await store.tagScanReports([unlisted])).toBe(0);
+    expect(await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: unlisted })).toMatchObject({ summary: { source: 'scan' } });
+    // The server adds the missing entry from the report: tagged, so not in the list.
+    await fillMissingSummaries({ all: true });
+    expect(await count(db, COLLECTIONS.summaries, { reportId: unlisted })).toBe(1);
+    expect(await listed(unlisted)).toEqual([]);
+  });
+
+  it('keeps the tag when a tagged report with no list entry is rewritten before the entry is rebuilt (item 5 self-review #2)', async () => {
+    const db = getDBName();
+    const listed = async (reportId: string) =>
+      (await find<{ reportId: string }>(db, COLLECTIONS.summaries, { ...listFilter({}), reportId })).map((doc) => doc.reportId);
+    const source = freshId();
+    const saved = storedReport(source);
+    await store.saveReport(saved.report, saved.runs);
+    const { _id, ...fields } = (await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: source }))!;
+    const unlisted = freshId('desktop');
+    const text = JSON.stringify({ ...JSON.parse(fields.report as string), reportId: unlisted });
+    await update(db, COLLECTIONS.reports, { reportId: unlisted }, { ...fields, reportId: unlisted, report: text, summary: { ...(fields.summary as object), reportId: unlisted } }, { upsert: true });
+    await store.tagScanReports([unlisted]);
+    // A reanalyze rewrites it from its JSON, which carries no tag, before the fill adds its list entry.
+    await store.updateReport(JSON.parse(text));
+    expect(await findOne<Record<string, unknown>>(db, COLLECTIONS.reports, { reportId: unlisted })).toMatchObject({ summary: { source: 'scan' } });
+    expect(await count(db, COLLECTIONS.summaries, { reportId: unlisted })).toBe(1);
+    expect(await listed(unlisted)).toEqual([]);
   });
 
   describe('the UI server on MongoDB', () => {

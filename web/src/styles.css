@@ -651,6 +651,15 @@ a:hover {
   width: calc(100% - 16px);
   margin: 0 8px 12px;
 }
+/* Show or hide the daily scan's reports (item 5). */
+.sidebar-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
 
 .host-group + .host-group {
   margin-top: 16px;

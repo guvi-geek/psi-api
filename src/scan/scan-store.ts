@@ -29,7 +29,9 @@ export interface ScanAlert {
   scanId: string;
   /**
    * `opening`: claimed, the GitHub issue not opened yet, or its open failed. The claim is kept either way; once it is
-   * older than the lease, it is retaken, and the issue is looked for by title before another is opened.
+   * older than the lease, it is retaken, and the issue is looked for by title before another is opened. `closed` with
+   * no issue number: an alert that never opened, closed once its day no longer needed one. Like any closed alert, it
+   * ends that day's alerts: a later Retry of the day that hangs opens none (follow-up self-review #6).
    */
   state: 'opening' | 'open' | 'closed';
   claimedAt: Date;
@@ -385,6 +387,22 @@ export class ScanStore {
     await update<ScanRun & { repairedAt: Date | null }>(this.db, SCAN_COLLECTIONS.runs, { scanId }, { repairedAt: null });
   }
 
+  /** Every report the daily scan saved: each item's own report, and the one a second run confirmed against. */
+  async scanReportIds(): Promise<string[]> {
+    const items = await find<ScanItem>(
+      this.db,
+      SCAN_COLLECTIONS.items,
+      { $or: [{ reportId: { $ne: null } }, { scanReportId: { $exists: true } }] } as Filter<ScanItem>,
+      { projection: { _id: 0, reportId: 1, scanReportId: 1 } },
+    );
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item.reportId) ids.add(item.reportId);
+      if (item.scanReportId) ids.add(item.scanReportId);
+    }
+    return [...ids];
+  }
+
   /**
    * Claims the right to open the late-scan alert of a day. 'new' or 'retaken' for one caller only: the first to
    * insert the day's record, or a later one when the record is still `opening` and its claim is older
@@ -433,8 +451,13 @@ export class ScanStore {
     return taken.matchedCount === 1;
   }
 
-  async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date): Promise<void> {
-    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) }, { state: 'open', issueNumber, issueUrl, openedAt: now });
+  /**
+   * Records the alert's issue. `onlyIfOpening`: only while the alert is still `opening`, so a caller whose claim may
+   * have run out (a slow lookup) never reopens an alert another process has closed since (item 5 self-review #5).
+   */
+  async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date, onlyIfOpening = false): Promise<void> {
+    const filter = onlyIfOpening ? { _id: alertId(scanId), state: 'opening' as const } : { _id: alertId(scanId) };
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, filter, { state: 'open', issueNumber, issueUrl, openedAt: now });
   }
 
   /** Records the closing comment, so a close that fails is tried again without posting the comment again. */
@@ -444,6 +467,29 @@ export class ScanStore {
 
   async markAlertClosed(scanId: string, now: Date): Promise<void> {
     await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'open' }, { state: 'closed', closedAt: now });
+  }
+
+  /**
+   * Alerts of the days from `since` still `opening` whose claim is older than `leaseMs`: an open that failed, or whose
+   * reply was lost.
+   */
+  staleOpeningAlerts(since: string, now: Date, leaseMs: number): Promise<ScanAlert[]> {
+    return find<ScanAlert>(
+      this.db,
+      SCAN_COLLECTIONS.alerts,
+      { scanId: { $gte: since }, state: 'opening', claimedAt: { $lt: new Date(now.getTime() - leaseMs) } } as Filter<ScanAlert>,
+      { sort: { scanId: 1 } },
+    );
+  }
+
+  /** An alert that never opened, no longer needed and not found on GitHub: closed with no issue. */
+  async markAlertDropped(scanId: string, now: Date): Promise<void> {
+    await update<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId), state: 'opening' }, { state: 'closed', closedAt: now });
+  }
+
+  /** The late-scan alert record of a day, or null when none was claimed. */
+  alert(scanId: string): Promise<ScanAlert | null> {
+    return findOne<ScanAlert>(this.db, SCAN_COLLECTIONS.alerts, { _id: alertId(scanId) });
   }
 
   /** Alerts whose issue is open on GitHub. */
