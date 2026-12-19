@@ -38,9 +38,7 @@ function HealthBadge({ version }: { version: number }) {
   return (
     <>
       <PsiCallsToday health={data} />
-      {data.apiKeyConfigured ? (
-        <span className="badge badge-good">API key set</span>
-      ) : (
+      {!data.apiKeyConfigured && (
         <span className="badge badge-warn" title="Without PSI_API_KEY in .env, runs share Google's anonymous quota and usually fail with 429.">
           No API key
         </span>
