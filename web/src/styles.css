@@ -132,10 +132,22 @@ a:hover {
   align-items: center;
   gap: 12px;
 }
-/* In the bar the API key status is a quiet dot and a word, not a pill. */
+/* In the bar the status badges are a quiet dot and a few words, not pills. */
 .topbar .badge {
   padding: 0;
   border: 0;
+}
+/* The PSI call count's label: short where the run form needs the width. */
+.psi-calls-short {
+  display: none;
+}
+@media (max-width: 1150px) {
+  .psi-calls-long {
+    display: none;
+  }
+  .psi-calls-short {
+    display: inline;
+  }
 }
 
 .sidebar {

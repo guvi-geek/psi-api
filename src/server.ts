@@ -36,7 +36,7 @@ import { issueClientFromEnv } from './scan/github.js';
 import { registerScanRoutes } from './scan/routes.js';
 import { stallHoursFrom } from './scan/rules.js';
 import { SCAN_INDEXES, ScanStore } from './scan/scan-store.js';
-import { DEFAULT_PSI_DAILY_QUOTA, PsiCallCounter, psiDailyQuotaFromEnv } from './psi-calls.js';
+import { DEFAULT_PSI_DAILY_QUOTA, PSI_CALLS_REFRESH_MS, PsiCallCounter, psiDailyQuotaFromEnv } from './psi-calls.js';
 
 loadEnv();
 
@@ -728,6 +728,9 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
       const psiCalls = new PsiCallCounter({ warn: (message) => app.log.warn(message) });
       // Today's count read once at start, so the first /health has it.
       void psiCalls.refresh();
+      // And every minute: other servers on the database count too, and /health only starts a read when it is asked
+      // (code review 19 Dec #4). refresh() never rejects.
+      setInterval(() => void psiCalls.refresh(), PSI_CALLS_REFRESH_MS).unref();
       const scan = scanOff
         ? null
         : new DailyScan({
