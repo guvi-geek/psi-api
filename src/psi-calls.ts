@@ -30,7 +30,10 @@ export interface PsiCallCounterOptions {
 
 export class PsiCallCounter {
   private lastWarnAt = 0;
-  /** Today's count as last read, plus this process's own calls since: what /health shows. */
+  /**
+   * Today's count, what /health shows: the stored count as last read, or as this process's last counted call left it,
+   * whichever is larger. A day's count only goes up, so the larger is the newer (code review 19 Dec #5).
+   */
   private cached: { day: string; calls: number; readAt: number } | null = null;
   private reading: Promise<void> | null = null;
 
@@ -46,23 +49,25 @@ export class PsiCallCounter {
 
   /** Counts one HTTP request to PSI. It returns at once and never throws: the write runs on its own. */
   count(): void {
-    void this.add(this.now()).catch((error: unknown) => this.warnSometimes(error));
+    void this.add(this.now()).catch((error: unknown) => this.warnSometimes('could not count a PSI request (the measurement goes on)', error));
   }
 
   /** Adds one request to its India day; resolves once stored. */
   async add(at: Date): Promise<void> {
     const write = () =>
       increment<PsiCallDay>(this.db(), PSI_CALLS_COLLECTION, { _id: istDate(at) }, { calls: 1 }, { max: { updatedAt: at } }, { upsert: true });
+    let day: PsiCallDay | null;
     try {
-      await write();
+      day = await write();
     } catch (error) {
       // Two first requests of a day at once: MongoDB 3.6 does not retry the upsert that lost on _id.
       // The day exists now, so the second try adds to it.
       if ((error as { code?: unknown } | null)?.code !== 11000) throw error;
-      await write();
+      day = await write();
     }
-    // This process's own call shows at once; other processes' calls arrive with the next read.
-    if (this.cached?.day === istDate(at)) this.cached.calls += 1;
+    // This process's own call shows at once, as the count the write left: not a +1 on the copy, which a read in flight
+    // may already include or may overwrite when it lands (code review 19 Dec #5).
+    if (day && this.cached?.day === day._id) this.cached.calls = Math.max(this.cached.calls, day.calls);
   }
 
   /** The requests counted for the India day of `at` (today by default); 0 before the first. */
@@ -77,9 +82,13 @@ export class PsiCallCounter {
     const at = this.now();
     this.reading = this.calls(at)
       .then((calls) => {
-        this.cached = { day: istDate(at), calls, readAt: at.getTime() };
+        const day = istDate(at);
+        // Never lowered: a call this process counted while the read was on its way can be newer than the read.
+        this.cached = { day, calls: this.cached?.day === day ? Math.max(this.cached.calls, calls) : calls, readAt: at.getTime() };
       })
-      .catch(() => undefined)
+      // Logged, as a failed count is: a count that cannot be read leaves /health at null, and the log says why
+      // (code review 19 Dec #6).
+      .catch((error: unknown) => this.warnSometimes("could not read today's PSI call count", error))
       .finally(() => {
         this.reading = null;
       });
@@ -97,11 +106,15 @@ export class PsiCallCounter {
     return this.cached?.day === day ? this.cached.calls : null;
   }
 
-  private warnSometimes(error: unknown): void {
+  private warnSometimes(what: string, error: unknown): void {
     const now = Date.now();
     if (now - this.lastWarnAt < WARN_EVERY_MS) return;
     this.lastWarnAt = now;
-    this.options.warn(`could not count a PSI request (the measurement goes on): ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      this.options.warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      // A log that cannot be written (the server's logger not made yet, at start) must not fail the count or the read.
+    }
   }
 }
 
