@@ -67,7 +67,7 @@ function PsiCallsToday({ health }: { health: Health }) {
   return (
     <span
       className="badge psi-calls"
-      title="PSI requests the server sent since midnight India time, retries included, but not a 429 refusal or one that never reached Google; the CLI's calls are not counted. Read again when you come back to this tab or a run finishes. Google's daily quota resets at midnight Pacific time (13:30 India time in winter, 12:30 in summer), so near the quota this count is a guide, not Google's own figure."
+      title="PSI requests the servers on this database sent since midnight India time, retries included, but not a 429 refusal or a network error before Google answered (such a request usually never reached Google); the CLI's calls are not counted. Read again when you come back to this tab or a run finishes. Google's daily quota resets at midnight Pacific time (13:30 India time in winter, 12:30 in summer), so near the quota this count is a guide, not Google's own figure."
     >
       <span className="badge-lines">
         <span>PSI calls today:</span>

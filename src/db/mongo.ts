@@ -6,7 +6,7 @@
  * the CLI never imports this file: it keeps its reports as files.
  *
  * The wrapper below plays the part of mongo-orm.php: insert, read, `$set`
- * updates and `$inc` counters only. GUVI bans destructive database operations, so it has no
+ * updates, and `$inc` counters (with `$max`) only. GUVI bans destructive database operations, so it has no
  * delete, drop, replace or `$unset`. Every call names its own database and
  * collection, so no query can run against a collection an earlier call chose.
  *

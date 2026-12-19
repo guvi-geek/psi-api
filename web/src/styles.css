@@ -2000,6 +2000,24 @@ a.tab:hover {
   }
 }
 
+/* Below 1100 px the run form's cells and the badges beside it no longer fit in one row, and the form would cover the
+   badges, so the form takes a second row of the top bar. The list stays beside the workspace until 860 px. */
+@media (max-width: 1100px) {
+  :root {
+    --topbar: 104px;
+  }
+  .topbar {
+    flex-wrap: wrap;
+    align-content: center;
+    row-gap: 8px;
+  }
+  .run-form {
+    order: 3;
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
 /* The form takes its own row, and the list stacks above the workspace. */
 @media (max-width: 860px) {
   .topbar {
