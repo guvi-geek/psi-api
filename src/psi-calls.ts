@@ -29,7 +29,8 @@ export interface PsiCallCounterOptions {
 }
 
 export class PsiCallCounter {
-  private lastWarnAt = 0;
+  /** Per message, so failed counts and failed reads are each logged (verify review 19 Dec #1). */
+  private lastWarnAt = new Map<string, number>();
   /**
    * Today's count, what /health shows: the stored count as last read, or as this process's last counted call left it,
    * whichever is larger. A day's count only goes up, so the larger is the newer (code review 19 Dec #5).
@@ -66,8 +67,11 @@ export class PsiCallCounter {
       day = await write();
     }
     // This process's own call shows at once, as the count the write left: not a +1 on the copy, which a read in flight
-    // may already include or may overwrite when it lands (code review 19 Dec #5).
-    if (day && this.cached?.day === day._id) this.cached.calls = Math.max(this.cached.calls, day.calls);
+    // may already include or may overwrite when it lands (code review 19 Dec #5). With no copy of the day yet (none,
+    // or yesterday's), the write's count starts one; readAt 0 has today() read the day again for other processes'.
+    if (!day) return;
+    if (!this.cached || this.cached.day < day._id) this.cached = { day: day._id, calls: day.calls, readAt: 0 };
+    else if (this.cached.day === day._id) this.cached.calls = Math.max(this.cached.calls, day.calls);
   }
 
   /** The requests counted for the India day of `at` (today by default); 0 before the first. */
@@ -83,6 +87,8 @@ export class PsiCallCounter {
     this.reading = this.calls(at)
       .then((calls) => {
         const day = istDate(at);
+        // A read of an earlier day, landing after this process counted a call on a newer one, changes nothing.
+        if (this.cached && this.cached.day > day) return;
         // Never lowered: a call this process counted while the read was on its way can be newer than the read.
         this.cached = { day, calls: this.cached?.day === day ? Math.max(this.cached.calls, calls) : calls, readAt: at.getTime() };
       })
@@ -108,12 +114,12 @@ export class PsiCallCounter {
 
   private warnSometimes(what: string, error: unknown): void {
     const now = Date.now();
-    if (now - this.lastWarnAt < WARN_EVERY_MS) return;
-    this.lastWarnAt = now;
+    if (now - (this.lastWarnAt.get(what) ?? 0) < WARN_EVERY_MS) return;
+    this.lastWarnAt.set(what, now);
     try {
       this.options.warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
     } catch {
-      // A log that cannot be written (the server's logger not made yet, at start) must not fail the count or the read.
+      // A logger that throws must not fail the count or the read.
     }
   }
 }
