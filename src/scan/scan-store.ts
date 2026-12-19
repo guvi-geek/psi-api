@@ -546,9 +546,13 @@ export class ScanStore {
     );
   }
 
-  /** Keeps the time a try builds the week's digest from, while the week is still opening. */
-  async markDigestTried(monday: string, now: Date): Promise<void> {
-    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { triedAt: now });
+  /**
+   * Keeps the time a try builds the week's digest from, while the week is still opening and the try still holds the
+   * claim it took at `now` (claimDigest wrote `claimedAt: now`). False when another tick or process has taken it since.
+   */
+  async markDigestTried(monday: string, now: Date): Promise<boolean> {
+    const kept = await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening', claimedAt: now }, { triedAt: now });
+    return kept.matchedCount === 1;
   }
 
   /** A past week whose digest never opened and was not found on GitHub. */

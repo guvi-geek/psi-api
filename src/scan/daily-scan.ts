@@ -445,8 +445,9 @@ export class DailyScan {
     let opened: { number: number; url: string; assigned?: boolean };
     try {
       // This try's time, kept before GitHub is called: its body counts perf issues up to it, so a later try that finds
-      // this issue records it as the opening time (code review 19 Dec #4).
-      await store.markDigestTried(monday, now);
+      // this issue records it as the opening time (code review 19 Dec #4). Only while this tick still holds the claim:
+      // a try slow enough to lose it to another opens nothing (verify review 19 Dec #5).
+      if (!(await store.markDigestTried(monday, now))) return;
       const body = digestBody(await this.digestData(monday, now, settings), this.options.publicUrl);
       opened = await issues.open(digestTitle(monday), body, [DIGEST_LABEL], issues.assignee ? [issues.assignee] : []);
     } catch (error) {
@@ -470,9 +471,10 @@ export class DailyScan {
   }
 
   /**
-   * Settles earlier weeks' digests whose open failed late in their week (second review #4), then, once this week's
-   * digest is open, closes the open digests of earlier weeks. Until this week's opens, last week's stays open. A close
-   * that fails is tried again once its 10-minute lease ends (second review #5).
+   * `monday`: the week whose digest is due (last week's before this Monday's scan time). Settles the digests of the
+   * weeks before it still opening, whose tries ended at the next Monday's scan time (second review #4), then, once
+   * `monday`'s digest is open, closes the open digests of the weeks before it. Until it opens, the one before stays
+   * open. A close that fails is tried again once its 10-minute lease ends (second review #5).
    */
   private async closeOldDigests(issues: IssueClient, now: Date, monday: string): Promise<void> {
     const { store, log } = this.options;

@@ -864,7 +864,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.digest(monday)).toMatchObject({ state: 'open', openedAt: secondTry, triedAt: secondTry });
   });
 
-  it('tries a digest whose open failed late on Sunday again after midnight, until the next Monday\'s scan time (code review 19 Dec #2)', async () => {
+  it('tries a digest whose open failed late on Sunday again after midnight, before the next Monday\'s scan time (code review 19 Dec #2)', async () => {
     await onlyPage('digest-sunday');
     const monday = toMonday();
     const nextMonday = addDays(monday, 7);
@@ -880,6 +880,7 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
       const digests = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
       expect(digests.map((opened) => opened.title)).toEqual([`Weekly scan digest: ${addDays(monday, -6)} to ${monday}`]);
       expect(await store.digest(monday)).toMatchObject({ state: 'open' });
+      // A check only: next week's has no record before its own scan, on this code as on the code before.
       expect(await store.digest(nextMonday)).toBeNull();
     } finally {
       // Back to 07:30, the time of day the other tests start from, a week on: no later test meets this one's days.
@@ -908,8 +909,8 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await scan.tick();
     const [digest] = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
     expect(digest!.body).toContain(`No result in these 7 days: ${new URL(unfinished).pathname} (mobile).`);
-    expect(digest!.body).not.toContain('(desktop)');
-    expect(digest!.body).not.toContain('digest-tried-3');
+    // On the "No result" line only: the body's open perf issues come from the shared test database.
+    expect(digest!.body).not.toMatch(/No result in these 7 days:[^\n]*(\(desktop\)|digest-tried-3)/);
   });
 
   it('keeps a scanned week\'s digest when the scan is switched off and on again after Monday\'s scan (second review #2)', async () => {

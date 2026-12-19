@@ -79,7 +79,7 @@ export interface DigestData {
   runs: Array<{ scanId: string; status: string; total: number }>;
   /** Finished daily items of this week and the week before. */
   items: DigestItem[];
-  /** The pages on now, once per strategy the scan runs: a pair with no result this week is listed. */
+  /** The pages on now that this week's scans tried, once per strategy the scan runs: a pair with no result this week is listed. */
   expected: Array<{ url: string; strategy: Strategy; group: string }>;
   /**
    * Where "opened" and "closed" start: when last week's digest opened, so an issue between that digest and
