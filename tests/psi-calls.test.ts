@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { closeMongo, connectMongo, findOne, getDBName } from '../src/db/mongo.js';
 import { DEFAULT_PSI_DAILY_QUOTA, PsiCallCounter, psiDailyQuotaFromEnv } from '../src/psi-calls.js';
 import { FileStore } from '../src/report-store.js';
@@ -101,7 +101,11 @@ describe('the daily PSI call count in /health and the measurements', () => {
     await broken.refresh();
     expect(warnings).toEqual(["could not read today's PSI call count: no database"]);
     expect(broken.today()).toBeNull();
-    // At start the server's logger is not made yet: the read still resolves.
+    // A failed count has its own 10 minutes: it is logged too (verify review 19 Dec #1).
+    broken.count();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(warnings).toEqual(["could not read today's PSI call count: no database", 'could not count a PSI request (the measurement goes on): no database']);
+    // A logger that throws: the read still resolves.
     const early = new PsiCallCounter({
       warn: () => {
         throw new ReferenceError("Cannot access 'app' before initialization");
@@ -138,8 +142,15 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     // The first requests of a day from two processes at once: both upserts land, none lost.
     await Promise.all([one.add(clock), two.add(clock), one.add(clock), two.add(clock)]);
     expect(await two.calls()).toBe(4);
-    // /health's copy: none until read (the first call starts the read), then the stored count (code review #2).
-    expect(one.today()).toBeNull();
+    // /health's copy: none before a process reads or counts anything today (the first call starts the read), then the
+    // stored count (code review #2).
+    const three = new PsiCallCounter({ warn: (message) => warnings.push(message), now: () => clock });
+    expect(three.today()).toBeNull();
+    await three.refresh();
+    expect(three.today()).toBe(4);
+    // A process that counted calls has a copy from its own writes, and reads the day again for the others' (verify
+    // review 19 Dec #4).
+    expect(one.today()).not.toBeNull();
     await one.refresh();
     expect(one.today()).toBe(4);
     // 23:59 India time is still the same day; 00:00 is the next.
@@ -188,6 +199,17 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     await two.add(clock);
     await one.add(clock);
     expect(one.today()).toBe(13);
+    // A read that started before this process's last call and lands after it does not lower the copy: the read's
+    // older answer, set in place of the database's (verify review 19 Dec #3).
+    await one.add(clock);
+    const stale = vi.spyOn(one, 'calls').mockResolvedValueOnce(13);
+    await one.refresh();
+    stale.mockRestore();
+    expect(one.today()).toBe(14);
+    // A process's first call of the day starts its copy, without a read.
+    const fresh = new PsiCallCounter({ warn: () => undefined, now: () => clock });
+    await fresh.add(clock);
+    expect(fresh.today()).toBe(15);
   });
 
   it('logs a failed count once, never throws from count(), and answers null when the count cannot be read', async () => {
