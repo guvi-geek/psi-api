@@ -835,6 +835,83 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(await store.digest(monday)).toMatchObject({ state: 'open', issueNumber: 101 + issues.opened.indexOf(digests()[0]!), openedAt: firstTry });
   });
 
+  it('records a found digest as opened at the try that made it, not the first try (code review 19 Dec #4)', async () => {
+    let tries = 0;
+    class SecondTryLost extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        if (!labels.includes('scan-digest')) return super.open(title, body, labels, assignees);
+        tries += 1;
+        // The first try fails before GitHub makes anything; the second makes the issue and loses the reply.
+        if (tries === 1) throw new Error('GitHub POST /issues: 500 Internal Server Error');
+        const opened = await super.open(title, body, labels, assignees);
+        if (tries === 2) throw new Error('GitHub POST /issues: 502 Bad Gateway');
+        return opened;
+      }
+    }
+    const issues = new SecondTryLost();
+    const scan = scanWith(issues);
+    const monday = await scanMonday(scan, 'digest-second-try');
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    const secondTry = clock;
+    await scan.tick();
+    expect(tries).toBe(2);
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    // Found, not opened again, and opened when the second try built it: next week's digest counts from there.
+    expect(tries).toBe(2);
+    expect(await store.digest(monday)).toMatchObject({ state: 'open', openedAt: secondTry, triedAt: secondTry });
+  });
+
+  it('tries a digest whose open failed late on Sunday again after midnight, until the next Monday\'s scan time (code review 19 Dec #2)', async () => {
+    await onlyPage('digest-sunday');
+    const monday = toMonday();
+    const nextMonday = addDays(monday, 7);
+    // The week's digest: claimed on Sunday at 23:55, its open failed (GitHub made nothing).
+    await store.claimDigest(monday, digestWeek(monday), new Date(Date.parse(`${addDays(monday, 6)}T23:55:00+05:30`)), 10 * 60_000);
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // 00:06 on the next Monday, before its scan time: the claim has ended, so the week's digest is tried again and
+    // opens, instead of being marked skipped; next week's does not open before its own scan.
+    clock = new Date(Date.parse(`${nextMonday}T00:06:00+05:30`));
+    try {
+      await scan.tick();
+      const digests = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+      expect(digests.map((opened) => opened.title)).toEqual([`Weekly scan digest: ${addDays(monday, -6)} to ${monday}`]);
+      expect(await store.digest(monday)).toMatchObject({ state: 'open' });
+      expect(await store.digest(nextMonday)).toBeNull();
+    } finally {
+      // Back to 07:30, the time of day the other tests start from, a week on: no later test meets this one's days.
+      clock = new Date(Date.parse(`${addDays(nextMonday, 7)}T07:30:00+05:30`));
+    }
+  });
+
+  it('lists no result only for the pages the week\'s scans tried, not a page or strategy added after them (code review 19 Dec #3)', async () => {
+    const first = await onlyPage('digest-tried');
+    const second = `https://www.guvi.in/scan-test-${tag}-digest-tried-2`;
+    await store.addPage(second, 'A', 'test', clock);
+    const monday = toMonday();
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', new Date(clock.getTime() - DAY));
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // One page gets its result; the other is tried and never finishes.
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `digest-${scanId}`, metrics: metrics(90) });
+    const unfinished = item!.url === first ? second : first;
+    // After the scan: desktop and a third page are added.
+    await store.saveSettings({ strategies: ['mobile', 'desktop'] }, 'test', clock);
+    await store.addPage(`https://www.guvi.in/scan-test-${tag}-digest-tried-3`, 'A', 'test', clock);
+    // Past the scan's own deadline (3 hours from 07:30), the digest opens and names Monday as not finished.
+    clock = new Date(clock.getTime() + 3 * HOUR + 60_000);
+    await scan.tick();
+    const [digest] = issues.opened.filter((opened) => opened.labels.includes('scan-digest'));
+    expect(digest!.body).toContain(`No result in these 7 days: ${new URL(unfinished).pathname} (mobile).`);
+    expect(digest!.body).not.toContain('(desktop)');
+    expect(digest!.body).not.toContain('digest-tried-3');
+  });
+
   it('keeps a scanned week\'s digest when the scan is switched off and on again after Monday\'s scan (second review #2)', async () => {
     const issues = new FakeIssues();
     const scan = scanWith(issues);

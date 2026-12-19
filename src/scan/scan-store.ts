@@ -38,8 +38,13 @@ export interface ScanDigest {
    */
   state: 'opening' | 'open' | 'closed' | 'skipped';
   claimedAt: Date;
-  /** The first claim's time: the digest's opening time when an earlier try's issue is found later (second review #3). */
+  /** The first claim's time: the digest's opening time when an earlier try's issue is found later and the record has no triedAt (second review #3). */
   firstClaimedAt?: Date | null;
+  /**
+   * The latest try's time, kept before it calls GitHub: its body counts perf issues up to it, so it is the digest's
+   * opening time when that try's issue is found later (code review 19 Dec #4).
+   */
+  triedAt?: Date | null;
   /** When a tick or process took the close: a lease, so a failing close is tried every 10 minutes (second review #5). */
   closingAt?: Date | null;
   issueNumber: number | null;
@@ -541,6 +546,11 @@ export class ScanStore {
     );
   }
 
+  /** Keeps the time a try builds the week's digest from, while the week is still opening. */
+  async markDigestTried(monday: string, now: Date): Promise<void> {
+    await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { triedAt: now });
+  }
+
   /** A past week whose digest never opened and was not found on GitHub. */
   async markDigestSkipped(monday: string, now: Date): Promise<void> {
     await update<ScanDigest>(this.db, SCAN_COLLECTIONS.digests, { _id: digestId(monday), state: 'opening' }, { state: 'skipped', closedAt: now });
@@ -574,7 +584,7 @@ export class ScanStore {
    */
   async digestReads(days: { from: string; to: string; itemsFrom: string }, times: { start: Date; end: Date }) {
     const issue = { projection: { issueNumber: 1, issueUrl: 1, url: 1, strategy: 1, openScanId: 1 } };
-    const [runs, items, opened, closed, open, alerts, calls, before] = await Promise.all([
+    const [runs, items, opened, closed, open, alerts, calls, before, tried] = await Promise.all([
       find<ScanRun>(this.db, SCAN_COLLECTIONS.runs, { scanId: { $gte: days.from, $lte: days.to } } as Filter<ScanRun>, { projection: { scanId: 1, status: 1, total: 1 } }),
       find<ScanItem>(
         this.db,
@@ -589,8 +599,10 @@ export class ScanStore {
       find<{ _id: string; calls: number }>(this.db, PSI_CALLS_COLLECTION, { _id: { $gte: days.from, $lte: days.to } }),
       // Any day counted before these: the counter was on, so a week with none counted had no calls.
       find<{ _id: string }>(this.db, PSI_CALLS_COLLECTION, { _id: { $lt: days.from } }, { projection: { _id: 1 }, limit: 1 }),
+      // What the days' scans tried, finished or not: "no result" names only these (code review 19 Dec #3).
+      find<ScanItem>(this.db, SCAN_COLLECTIONS.items, { scanId: { $gte: days.from, $lte: days.to }, kind: 'scan' } as Filter<ScanItem>, { projection: { url: 1, strategy: 1 } }),
     ]);
-    return { runs, items, opened, closed, open, alerts, calls, counted: before.length > 0 };
+    return { runs, items, opened, closed, open, alerts, calls, counted: before.length > 0, tried };
   }
 
   /**
