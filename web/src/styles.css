@@ -295,7 +295,8 @@ a:hover {
   text-decoration: none;
 }
 /* Disabled means "not now" (Run now after today's scan, Save with nothing changed); a button that is working says so with aria-busy below. */
-.button:disabled {
+.button:disabled,
+.button[aria-disabled='true'] {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -650,6 +651,15 @@ a:hover {
 .sidebar-filter {
   width: calc(100% - 16px);
   margin: 0 8px 12px;
+}
+/* Show or hide the daily scan's reports (item 5). */
+.sidebar-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 12px;
+  font-size: 13px;
+  cursor: pointer;
 }
 
 .host-group + .host-group {
@@ -2390,4 +2400,120 @@ a.tab:hover {
   /* Always two lines tall, so a short path's row is as tall as a long one's. */
   line-height: 1.5;
   min-height: 3em;
+}
+
+/*
+ * The Results panel's heading row: the title on the left, the day picker on the right, both on the
+ * centre line (the picker is taller than the title's text). The picker wraps under the title only
+ * when the panel is too narrow for both.
+ */
+.scan-results-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 12px;
+}
+.scan-results-head .panel-title {
+  margin: 0;
+}
+/* A past day has no intro paragraph: the panel keeps the gap the live view's lede gives (design review #9). */
+.scan > .page-title + .scan-results {
+  margin-top: 20px;
+}
+.scan-results-summary {
+  margin: -4px 0 14px;
+  font-size: 13px;
+}
+.scan-results-empty {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 8px 0 4px;
+}
+.scan-results-empty p {
+  margin: 0;
+}
+/* Another day loading: the last day's rows stay, quieter, so the panel never flashes empty. */
+.scan-results-body {
+  transition: opacity 0.15s ease;
+}
+.scan-results-body[aria-busy='true'] {
+  opacity: 0.5;
+}
+
+/* The day picker: ‹ earlier, the date, later ›, and Latest on a past day. One 28px row, as the
+   panel's other compact controls. */
+.scan-day-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.scan-day-step {
+  width: 28px;
+}
+.button-quiet.button-compact.scan-day-step {
+  padding: 0;
+}
+.scan-day-step:not(.is-off):hover {
+  color: var(--text);
+}
+/* A step with no scan behind it stays muted on hover, which .button-quiet:hover would brighten (design review #11). */
+.scan-day-step.is-off,
+.scan-day-step.is-off:hover {
+  color: var(--muted);
+}
+.scan-day-step.is-off {
+  opacity: 0.35;
+  cursor: default;
+}
+.scan-day-input {
+  /* Fixed: Chrome sizes the field for a 6-digit year when it has no max, which shifted the bar 16px. */
+  width: 132px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.scan-day-input::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  opacity: 0.6;
+}
+.scan-day-input:hover::-webkit-calendar-picker-indicator {
+  opacity: 1;
+}
+.scan-day-latest {
+  margin-left: 4px;
+}
+.scan-day-latest:hover {
+  color: var(--text);
+}
+
+@media (max-width: 560px) {
+  /* A phone: the picker takes the whole row under the title, with finger-sized targets. */
+  .scan-day-bar {
+    flex-basis: 100%;
+    /* Under ~345px the row is too narrow for Latest too: it drops to a line of its own (code review 2, #3). */
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .scan-day-input {
+    flex: 1;
+    width: auto;
+    /* A whole date; below this the row wraps Latest rather than cut the date. */
+    min-width: 128px;
+  }
+  .scan-day-step,
+  .scan-day-input,
+  .scan-day-latest {
+    height: 44px;
+  }
+  .scan-day-step {
+    width: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-results-body {
+    transition: none;
+  }
 }

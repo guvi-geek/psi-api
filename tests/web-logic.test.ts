@@ -189,6 +189,12 @@ describe('measuredAt', () => {
 });
 
 describe('parseRoute', () => {
+  it('opens one scan day by its date, and the live view without one', () => {
+    expect(parseRoute('#/scan')).toEqual({ name: 'scan' });
+    expect(parseRoute('#/scan/2026-12-10')).toEqual({ name: 'scan', date: '2026-12-10' });
+    expect(parseRoute('#/scan/yesterday')).toEqual({ name: 'missing', path: '/scan/yesterday' });
+  });
+
   it('shows not found for a malformed escape instead of throwing', () => {
     expect(parseRoute('#/report/%E0')).toEqual({ name: 'missing', path: '/report/%E0' });
     expect(parseRoute('#/run/%')).toEqual({ name: 'missing', path: '/run/%' });

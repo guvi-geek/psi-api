@@ -164,7 +164,7 @@ function Shell({ route }: { route?: Route }) {
       <main className="workspace" id="main">
         {route?.name === 'home' && <Home />}
         {route?.name === 'run' && <RunView jobId={route.jobId} onFinished={refreshReports} />}
-        {route?.name === 'scan' && <ScanView />}
+        {route?.name === 'scan' && <ScanView key={route.date ? 'day' : 'live'} date={route.date} />}
         {route?.name === 'report' && (
           <ReportView key={route.reportId} reportId={route.reportId} params={route.params} />
         )}
