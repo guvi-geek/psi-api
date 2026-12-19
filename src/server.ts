@@ -465,7 +465,8 @@ const notFound = (reportId: string) => ({
 
 export function buildServer(options: ServerOptions): FastifyInstance {
   const { store } = options;
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
+  const logLevel = process.env.LOG_LEVEL ?? 'info';
+  const app = Fastify({ logger: { level: logLevel } });
 
   app.setErrorHandler((error, _req, reply) => {
     const status = statusForError(error);
@@ -474,7 +475,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   // Each open tab asks every minute: kept out of the info log, so it does not bury the scan's and the retries' lines.
-  app.get('/health', { logLevel: 'warn' }, async () => ({
+  // Logged again when LOG_LEVEL asks for debug or trace (code review at 305588d, #7).
+  app.get('/health', logLevel === 'info' ? { logLevel: 'warn' } : {}, async () => ({
     status: 'ok',
     uptimeSeconds: Math.round(process.uptime()),
     apiKeyConfigured: Boolean(process.env.PSI_API_KEY),

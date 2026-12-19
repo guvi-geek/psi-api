@@ -37,6 +37,8 @@ export class PsiCallCounter {
    */
   private cached: { day: string; calls: number; readAt: number } | null = null;
   private reading: Promise<void> | null = null;
+  /** When the last read failed: /health tries again a minute later, not on every request (code review at 305588d, #2). */
+  private failedAt = 0;
 
   constructor(private readonly options: PsiCallCounterOptions) {}
 
@@ -48,7 +50,7 @@ export class PsiCallCounter {
     return this.options.db?.() ?? getDBName();
   }
 
-  /** Counts one HTTP request to PSI. It returns at once and never throws: the write runs on its own. */
+  /** Counts one request to PSI that may have used quota. It returns at once and never throws: the write runs on its own. */
   count(): void {
     void this.add(this.now()).catch((error: unknown) => this.warnSometimes('could not count a PSI request (the measurement goes on)', error));
   }
@@ -94,7 +96,10 @@ export class PsiCallCounter {
       })
       // Logged, as a failed count is: a count that cannot be read leaves /health at null, and the log says why
       // (code review 19 Dec #6).
-      .catch((error: unknown) => this.warnSometimes("could not read today's PSI call count", error))
+      .catch((error: unknown) => {
+        this.failedAt = at.getTime();
+        this.warnSometimes("could not read today's PSI call count", error);
+      })
       .finally(() => {
         this.reading = null;
       });
@@ -108,7 +113,8 @@ export class PsiCallCounter {
   today(): number | null {
     const now = this.now();
     const day = istDate(now);
-    if (!this.cached || this.cached.day !== day || now.getTime() - this.cached.readAt >= PSI_CALLS_REFRESH_MS) void this.refresh();
+    const due = !this.cached || this.cached.day !== day || now.getTime() - this.cached.readAt >= PSI_CALLS_REFRESH_MS;
+    if (due && now.getTime() - this.failedAt >= PSI_CALLS_REFRESH_MS) void this.refresh();
     return this.cached?.day === day ? this.cached.calls : null;
   }
 

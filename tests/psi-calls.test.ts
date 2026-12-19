@@ -190,10 +190,12 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
 
   it('logs a failed count once, never throws from count(), and answers null when the count cannot be read', async () => {
     const warnings: string[] = [];
+    let tries = 0;
     const broken = new PsiCallCounter({
       warn: (message) => warnings.push(message),
       now: () => clock,
       db: () => {
+        tries += 1;
         throw new Error('no database');
       },
     });
@@ -205,6 +207,16 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     expect(broken.today()).toBeNull();
     await broken.refresh();
     expect(broken.today()).toBeNull();
+    // After a failed read, /health tries again a minute later, not on every request (code review at 305588d, #2).
+    const before = tries;
+    broken.today();
+    broken.today();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(tries).toBe(before);
+    clock = new Date(clock.getTime() + 61_000);
+    broken.today();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(tries).toBe(before + 1);
   });
 
   it('counts a run end to end: POST /report on the server, the day in MongoDB, then /health (self-review 69a08f0 #1)', async () => {
@@ -222,8 +234,8 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     }) as typeof fetch;
     const app = buildServer({ store: new FileStore(dir), fetchImpl, sleepImpl: async () => {}, psiCalls: counter, psiDailyQuota: 40_000 });
     try {
-      // A page no other test here measures: the server's report cache is shared by every server in this file.
-      const measured = await app.inject({ method: 'POST', url: '/report', payload: { url: 'https://www.guvi.in/courses/', runs: 3, save: false } });
+      // force: the server's report cache is shared by every server in this file, and another test may measure this page.
+      const measured = await app.inject({ method: 'POST', url: '/report', payload: { url: 'https://www.guvi.in/courses/', runs: 3, save: false, force: true } });
       expect(measured.statusCode).toBe(200);
       expect(sent).toBe(3);
       // The counts are written in the background: the day's document reaches 3, then /health shows it.
@@ -234,5 +246,6 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
       await app.close();
       await rm(dir, { recursive: true, force: true });
     }
-  });
+    // Room for both waits on a slow database, so a failure names the wait that ran out (self-review 2 at 305588d).
+  }, 30_000);
 });
