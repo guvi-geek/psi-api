@@ -24,12 +24,21 @@ export interface IssueClient {
   close(number: number): Promise<void>;
   /** The issue's state on GitHub, to notice one closed by hand. Optional: test clients may leave it out. */
   state?(number: number): Promise<'open' | 'closed'>;
+  /**
+   * The open issue, updated since `since`, whose title starts with `titlePrefix` (the lowest number if several).
+   * Finds an issue GitHub made although its reply was lost. Optional: test clients may leave it out.
+   */
+  findOpen?(titlePrefix: string, since: Date): Promise<{ number: number; url: string } | null>;
 }
 
 export const DEFAULT_ISSUES_REPO = 'guvi-geek/psi-api';
 export const DROP_LABEL = 'perf-drop';
 /** The website (qwik-guvi) and the branch it deploys from. */
 export const DEFAULT_CHANGES: ChangesRepo = { repo: 'guvi-geek/qwik-guvi', branch: 'main' };
+/** Pages of 100 findOpen reads at most: 2,000 open issues and pull requests updated since its date. */
+export const FIND_OPEN_MAX_PAGES = 20;
+/** A GitHub call with no answer in this time fails, so a hung GitHub never holds the daily scan's minute tick. */
+export const GITHUB_TIMEOUT_MS = 30_000;
 
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 /** A GitHub login: letters, digits and single hyphens, at most 39 characters. */
@@ -81,15 +90,22 @@ export class GitHubIssues implements IssueClient {
     private readonly token: string,
     readonly repo: string,
     private readonly fetchImpl: typeof fetch = fetch,
-    options: { assignee?: string | null; changes?: ChangesRepo } = {},
+    options: { assignee?: string | null; changes?: ChangesRepo; timeoutMs?: number } = {},
   ) {
     if (!REPO.test(repo)) throw new Error(`GITHUB_ISSUES_REPO must be owner/name, not "${repo}"`);
     this.assignee = options.assignee ?? null;
     this.changes = options.changes ?? DEFAULT_CHANGES;
+    this.timeoutMs = options.timeoutMs ?? GITHUB_TIMEOUT_MS;
   }
 
+  private readonly timeoutMs: number;
+
   private async call<T>(method: string, path: string, body: unknown): Promise<T> {
+    // No answer in timeoutMs: a plain Error, not a GitHubError, so the caller treats it as "may have happened".
+    const timedOut = (error: unknown) =>
+      (error as { name?: string } | null)?.name === 'TimeoutError' ? new Error(`GitHub ${method} ${path}: no answer in ${this.timeoutMs / 1000} s`) : error;
     const response = await this.fetchImpl(`https://api.github.com/repos/${this.repo}${path}`, {
+      signal: AbortSignal.timeout(this.timeoutMs),
       method,
       headers: {
         authorization: `Bearer ${this.token}`,
@@ -99,6 +115,8 @@ export class GitHubIssues implements IssueClient {
         'x-github-api-version': '2022-11-28',
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }).catch((error: unknown) => {
+      throw timedOut(error);
     });
     if (!response.ok) {
       // GitHub's message and error fields only: never the request, which carries the token.
@@ -106,7 +124,9 @@ export class GitHubIssues implements IssueClient {
       const detail = reply?.message ?? response.statusText;
       throw new GitHubError(response.status, `GitHub ${method} ${path}: ${response.status} ${detail}`, Array.isArray(reply?.errors) ? reply.errors : []);
     }
-    return (await response.json()) as T;
+    return (await response.json().catch((error: unknown) => {
+      throw timedOut(error);
+    })) as T;
   }
 
   /**
@@ -167,6 +187,32 @@ export class GitHubIssues implements IssueClient {
 
   async close(number: number) {
     await this.call('PATCH', `/issues/${number}`, { state: 'closed' });
+  }
+
+  async findOpen(titlePrefix: string, since: Date) {
+    type Listed = { number: number; html_url: string; title: string; pull_request?: unknown };
+    const matches: Listed[] = [];
+    let complete = false;
+    // Every page, not the first 100 only: a caller takes "none found" as "none exists", and an issue pushed off the
+    // first page by newer ones would be left open for good (follow-up self-review #1). `since` bounds the walk; a page
+    // of fewer than 100 is the last.
+    for (let page = 1; page <= FIND_OPEN_MAX_PAGES; page++) {
+      const query = `?state=open&since=${encodeURIComponent(since.toISOString())}&per_page=100&page=${page}`;
+      const issues = await this.call<Listed[]>('GET', `/issues${query}`, undefined);
+      // The list holds pull requests too; the title, not a label, so an issue opened without its label is found.
+      matches.push(...issues.filter((issue) => !issue.pull_request && issue.title.startsWith(titlePrefix)));
+      if (issues.length < 100) {
+        complete = true;
+        break;
+      }
+    }
+    // Stopped at the page limit with nothing found: not known whether one exists further on. An error, not "none":
+    // a caller that takes "none" as "none exists" would leave that issue open for good (item 5 self-review #4).
+    if (!complete && matches.length === 0) {
+      throw new Error(`GitHub GET /issues: more than ${FIND_OPEN_MAX_PAGES * 100} open issues since ${since.toISOString()}; stopped looking`);
+    }
+    const found = matches.sort((a, b) => a.number - b.number)[0];
+    return found ? { number: found.number, url: found.html_url } : null;
   }
 }
 

@@ -29,7 +29,8 @@ export interface Cell {
   confirmStatus?: 'queued' | 'running' | 'done' | 'failed' | 'skipped' | null;
   reportId?: string | null;
   error?: string | null;
-  issue: { issueNumber: number; issueUrl: string } | null;
+  /** `closed`: a past day whose own scan closed this issue (GET /scan/day); the live view shows open issues only. */
+  issue: { issueNumber: number; issueUrl: string; closed?: boolean } | null;
 }
 
 export interface ScanState {
@@ -37,6 +38,8 @@ export interface ScanState {
   settings: { enabled: boolean; timeIst: string; strategies: Strategy[]; runs: number; updatedAt: string | null; updatedBy: string | null };
   /** `offReason`: why the issue flow is off, in words (missing from an older server). */
   issues: { on: boolean; repo: string | null; offReason?: string | null };
+  /** Open late-scan alerts: a day whose scan did not start, or stalled, past its deadline. Missing from an older server. */
+  lateScans?: Array<{ scanId: string; issueNumber: number | null; issueUrl: string | null }>;
   lastRun: {
     scanId: string;
     status: 'running' | 'done' | 'stopped';
@@ -49,6 +52,17 @@ export interface ScanState {
   /** Items of today's finished or stopped scan that Retry would put back. */
   retryable: number;
   results: Array<{ url: string; group: 'A' | 'B' | null; mobile: Cell | null; desktop: Cell | null }>;
+  /** The scan day before the one shown, and the first of all. Missing from an older server. */
+  days?: { previous: string | null; first: string | null };
+}
+
+/** One scan day, read only (GET /scan/day/:date). `run` is null on a day with no scan. */
+export interface DayState {
+  date: string;
+  today: string;
+  run: (NonNullable<ScanState['lastRun']> & { done: number; failed: number }) | null;
+  results: Array<{ url: string; group: 'A' | 'B' | null; mobile: Cell | null; desktop: Cell | null }>;
+  days: { previous: string | null; next: string | null; first: string | null };
 }
 
 export interface Page {

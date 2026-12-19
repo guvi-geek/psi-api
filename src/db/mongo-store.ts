@@ -14,6 +14,7 @@ import type { ReportCategories } from '../categories.js';
 import {
   hostKey,
   idPrefix,
+  namesReportId,
   SearchTooSlowError,
   summarize,
   SummaryNotSavedError,
@@ -21,6 +22,7 @@ import {
   type ReportStore,
   type ReportSummary,
 } from '../report-store.js';
+import type { Filter } from 'mongodb';
 import { atomicUpsert, estimatedCount, find, findOne, getDBName, indexesOf, update } from './mongo.js';
 
 export const COLLECTIONS = { reports: 'reports', runs: 'runs', categories: 'categories', summaries: 'summaries' } as const;
@@ -44,6 +46,18 @@ export const REQUIRED_INDEXES: IndexSpec[] = [
   { collection: COLLECTIONS.runs, keys: { reportId: 1, index: 1 } },
   { collection: COLLECTIONS.categories, keys: { reportId: 1 } },
   { collection: COLLECTIONS.summaries, keys: { reportId: 1 } },
+];
+
+/**
+ * Indexes `npm run db:indexes` also creates, which the server does not require: without them the
+ * queries still work, only slower. The plain report list leaves the daily scan's reports out
+ * (`summary.source` not 'scan'); walking the reportId index, it reads past every scan report to fill
+ * a page, about 50 more a day. With this index MongoDB can read only the reports that are not the scan's
+ * instead, all of them, keeping the newest page in memory: "not 'scan'" is two ranges of the first key, so
+ * the index cannot give reportId order. It picks whichever plan reads less (code review #5; item 5 code review #4).
+ */
+export const OPTIONAL_INDEXES: IndexSpec[] = [
+  { collection: COLLECTIONS.summaries, keys: { 'summary.source': 1, reportId: -1 }, unique: false },
 ];
 
 /** Which required indexes a database lacks, given each collection's index list. */
@@ -108,6 +122,8 @@ interface CategoriesDoc {
 }
 
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
+/** Report ids per tagging update (see tagScanReports). */
+const TAG_BATCH = 500;
 
 function isSafeId(reportId: string): boolean {
   return typeof reportId === 'string' && SAFE_ID.test(reportId);
@@ -146,6 +162,10 @@ export function listFilter(options: ListOptions): Record<string, unknown> {
     const pattern = { $regex: escapeRegex(options.q), $options: 'i' };
     filter.$or = [{ url: pattern }, { reportId: pattern }];
   }
+  // The daily scan's reports only when asked for. Read from the small summary while walking the
+  // reportId index; `$ne` also keeps summaries written before the tag existed (no field). A search that
+  // names a report id finds its report either way (an id pasted from an issue); a bare date does not.
+  if (!options.scans && !namesReportId(options.q)) filter['summary.source'] = { $ne: 'scan' };
   return filter;
 }
 
@@ -261,8 +281,20 @@ export class MongoStore implements ReportStore {
     return { reportId: report.reportId, location };
   }
 
-  async updateReport(report: AggregatedReport): Promise<void> {
-    assertReportId(report.reportId);
+  async updateReport(input: AggregatedReport): Promise<void> {
+    assertReportId(input.reportId);
+    // A scan report tagged after it was saved ("Tag old scan reports") carries the tag only in its list
+    // entry and its stored list fields, not in its JSON. Keep it: a rewrite must not put that report back into the
+    // report list. Both are read: a report whose list entry is missing (to be rebuilt by the fill) is tagged in its
+    // stored list fields only (item 5 self-review #2).
+    let report = input;
+    if (!report.source) {
+      const [entry, stored] = await Promise.all([
+        findOne<SummaryDoc>(getDBName(), COLLECTIONS.summaries, { reportId: report.reportId }, { projection: { 'summary.source': 1 } }),
+        findOne<ReportDoc>(getDBName(), COLLECTIONS.reports, { reportId: report.reportId }, { projection: { 'summary.source': 1 } }),
+      ]);
+      if (entry?.summary?.source === 'scan' || stored?.summary?.source === 'scan') report = { ...report, source: 'scan' };
+    }
     const result = await update<ReportDoc>(
       getDBName(),
       COLLECTIONS.reports,
@@ -303,9 +335,39 @@ export class MongoStore implements ReportStore {
     return doc ? (JSON.parse(doc.categories) as ReportCategories) : null;
   }
 
+  async tagScanReports(reportIds: string[]): Promise<number> {
+    let tagged = 0;
+    // In batches, so one update never carries an unbounded list. Each matches only untagged entries,
+    // so a second run (or a report the scan just saved, tagged at save) changes nothing.
+    for (let start = 0; start < reportIds.length; start += TAG_BATCH) {
+      const batch = reportIds.slice(start, start + TAG_BATCH);
+      // The report's own list fields first (code review #1): a report with no list entry gets one rebuilt from
+      // them (fillMissingSummaries), and it must come back tagged, not into the list. Only a report that has
+      // list fields: tagging one without would give it an entry with nothing but the tag.
+      await update<ReportDoc>(
+        getDBName(),
+        COLLECTIONS.reports,
+        { reportId: { $in: batch }, summary: { $exists: true }, 'summary.source': { $ne: 'scan' } } as Filter<ReportDoc>,
+        { 'summary.source': 'scan' } as Partial<ReportDoc>,
+        { multi: true },
+      );
+      // Counted from the list entries: what leaves the list now.
+      const result = await update<SummaryDoc>(
+        getDBName(),
+        COLLECTIONS.summaries,
+        { reportId: { $in: batch }, 'summary.source': { $ne: 'scan' } } as Filter<SummaryDoc>,
+        { 'summary.source': 'scan' } as Partial<SummaryDoc>,
+        { multi: true },
+      );
+      tagged += result.modifiedCount;
+    }
+    return tagged;
+  }
+
   async listSummaries(options: ListOptions = {}): Promise<ReportSummary[]> {
     // Report ids are timestamp-prefixed, so a reverse sort is newest first, as the file store lists them.
-    // The sort walks the unique reportId index, so a page reads only that page.
+    // The sort walks the unique reportId index, so a page reads only that page, plus, without scans=1, the daily
+    // scan's reports it passes over (see OPTIONAL_INDEXES).
     // It reads the small summaries collection, never the report text: a search that has to scan
     // reads only small documents, and is stopped after SEARCH_MAX_MS.
     const filter = listFilter(options);

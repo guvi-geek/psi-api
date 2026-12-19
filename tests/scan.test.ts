@@ -16,7 +16,7 @@ import { atomicUpsert, closeMongo, connectMongo, update } from '../src/db/mongo.
 import { FileStore, type ReportStore } from '../src/report-store.js';
 import { buildServer } from '../src/server.js';
 import { DailyScan, LEASE_MS, MAX_TRIES, type MeasureResult } from '../src/scan/daily-scan.js';
-import type { IssueClient } from '../src/scan/github.js';
+import { GitHubError, type IssueClient } from '../src/scan/github.js';
 import { istDate, nextDay, type ItemMetrics } from '../src/scan/rules.js';
 import { SCAN_COLLECTIONS, ScanStore, type ScanPage } from '../src/scan/scan-store.js';
 
@@ -38,17 +38,35 @@ class FakeIssues implements IssueClient {
   readonly repo = 'test/psi-api';
   constructor(readonly assignee: string | null = null) {}
   opened: Array<{ title: string; body: string; labels: string[]; assignees?: string[] }> = [];
+  /** Numbers start after this. A test that looks issues up in the shared database's records sets its own. */
+  base = 100;
   comments: Array<{ number: number; body: string }> = [];
   closed: number[] = [];
   async open(title: string, body: string, labels: string[], assignees?: string[]) {
     this.opened.push({ title, body, labels, ...(assignees?.length ? { assignees } : {}) });
-    return { number: 100 + this.opened.length, url: `https://github.com/test/psi-api/issues/${100 + this.opened.length}` };
+    return { number: this.base + this.opened.length, url: `https://github.com/test/psi-api/issues/${this.base + this.opened.length}` };
   }
   async comment(number: number, body: string) {
     this.comments.push({ number, body });
   }
+  /** Closes of issues this client had opened by then. */
+  private closedOwn = new Set<number>();
   async close(number: number) {
     this.closed.push(number);
+    // Ticks also close other days' alerts left open in the shared test database, often under the numbers this client
+    // hands out later: only a close of a number it had already opened closes one of its own.
+    if (number > this.base && number <= this.base + this.opened.length) this.closedOwn.add(number);
+  }
+  /** As GitHub's list: an open issue made by this client whose title starts with the prefix, lowest number first. */
+  async findOpen(titlePrefix: string) {
+    for (const [index, issue] of this.opened.entries()) {
+      const number = this.base + 1 + index;
+      if (!issue.title.startsWith(titlePrefix) || this.closedOwn.has(number)) continue;
+      const state = (this as { state?: (n: number) => Promise<'open' | 'closed'> }).state;
+      if (state && (await state.call(this, number)) === 'closed') continue;
+      return { number, url: `https://github.com/test/psi-api/issues/${number}` };
+    }
+    return null;
   }
 }
 
@@ -410,6 +428,693 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     await app.close();
   });
 
+  it('tags every report the scan saved, its own and the one a second run confirmed against (item 5)', async () => {
+    await onlyPage('tag-old');
+    const scan = scanWith(null);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // A confirmed drop: the day has a scan item and a confirm item, each with its report.
+    const dropDay = await scanDay(scan, 1, 70);
+    const asked: string[] = [];
+    const tagger = new DailyScan({
+      store,
+      reports: { tagScanReports: async (ids: string[]) => (asked.push(...ids), ids.length) } as unknown as ReportStore,
+      issues: null,
+      publicUrl: 'https://ui.test',
+      log,
+      now: () => clock,
+    });
+    const result = await tagger.tagOldScanReports('test');
+    expect(asked).toEqual(expect.arrayContaining([`scan-${dropDay}`, `confirm-${dropDay}`]));
+    expect(result).toEqual({ found: asked.length, tagged: asked.length });
+    // No duplicates: a confirm item's scanReportId is its day's own report.
+    expect(new Set(asked).size).toBe(asked.length);
+    // A store that cannot tag (the file store): null, and the route answers 501.
+    expect(await scanWith(null).tagOldScanReports('test')).toBeNull();
+  });
+
+  /** The scan switched on at 07:00 IST. The test clock starts at 07:30 IST. */
+  const scanOn = () => store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '07:00' }, 'test', clock);
+  const HOUR = 3600 * 1000;
+
+  it('opens one alert for a scan stalled past its deadline, assigned to the owner, and closes it when the scan finishes (item 4)', async () => {
+    await onlyPage('stalled');
+    await scanOn();
+    const issues = new FakeIssues('perf-owner');
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // 10:30 IST: past 07:00 + 3 hours, and the item is still queued.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine()).toHaveLength(1);
+    expect(mine()[0]).toMatchObject({ title: `Daily scan late: ${scanId} stuck at 0 of 1 items`, labels: ['scan-stalled'], assignees: ['perf-owner'] });
+    expect(mine()[0]!.body).toContain('has 0 of 1 items done, 0 failed, 1 still queued or running');
+    // One a day: the next tick opens no second alert.
+    await scan.tick();
+    expect(mine()).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(scanId);
+    // The scan finishes: the next tick comments and closes the alert.
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      await scan.record(item, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    }
+    await store.finishRunIfDone(scanId, clock);
+    await scan.tick();
+    expect(issues.comments.find((comment) => comment.body.startsWith(`The scan for ${scanId} finished`))?.body).toContain('1 done, 0 failed. Closing.');
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
+  it('names a scan held open only by a second run past its deadline, not "stuck at 1 of 1" (review #6)', async () => {
+    await onlyPage('stall-second-run');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    for (const score of [90, 91, 89]) await scanDay(scan, 1, score);
+    // Day 4: the daily item drops, so a second run is queued; it never runs.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    const { scanId } = await scan.runNow('test');
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(70) });
+    expect((await store.progress(scanId)).secondRuns).toBe(1);
+    await scanOn();
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine.map((opened) => opened.title)).toEqual([`Daily scan late: ${scanId} waiting on 1 second run`]);
+    expect(mine[0]!.body).toContain('has 1 of 1 items done, 0 failed, 0 still queued or running');
+    expect(mine[0]!.body).toContain('1 second run of a drop (same-day confirmation) still queued or running');
+  });
+
+  it('opens a "did not start" alert for a day with no page on, and closes it once the day has passed (item 4)', async () => {
+    await onlyPage('not-started');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    // The next day: no scan ever ran for it, so its alert closes.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
+  });
+
+  it('keeps a "did not start" alert open for a day with an empty run from older code, not closed as "finished: 0 done" (code review #1)', async () => {
+    await onlyPage('empty-run-alert');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const day = istDate(clock);
+    // The run an older version made while no page was on: done at once, with no items.
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: day }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    // The next minutes: still open, no "finished" comment.
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(day);
+    expect(issues.comments.some((comment) => comment.body.startsWith(`The scan for ${day} finished`))).toBe(false);
+    // Once the day's window has ended: closed as a day no scan ran.
+    clock = new Date(clock.getTime() + 24 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`)).toBe(true);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(day);
+  });
+
+  it('reports no day the scan was off for, and gives a day it was switched on during its full margin (review #1)', async () => {
+    await onlyPage('switched-on');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // The scan is off all of day D. At 08:00 the next morning it is switched on: D's window is still open.
+    const offDay = istDate(clock);
+    clock = new Date(clock.getTime() + 24.5 * HOUR);
+    const today = istDate(clock);
+    await scanOn();
+    expect((await store.settings()).enabledAt).toEqual(clock);
+    await scan.tick(); // starts today's scan at 08:00
+    expect(issues.opened.filter((opened) => opened.title.includes(offDay))).toEqual([]);
+    // Today's scan started at 08:00, not 07:00: at 10:30 it is not late yet (07:00 + 3h would be).
+    clock = new Date(clock.getTime() + 2.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(today))).toEqual([]);
+    // At 11:00 (08:00 + 3h), still stuck: late.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.map((opened) => opened.title)).toContain(`Daily scan late: ${today} stuck at 0 of 1 items`);
+    // Saving again while on keeps the first switch-on time.
+    const first = (await store.settings()).enabledAt;
+    await scanOn();
+    expect((await store.settings()).enabledAt).toEqual(first);
+  });
+
+  it('gives a scan started by moving the scan time earlier its full margin, not an alert at once (self-review #2)', async () => {
+    await onlyPage('time-moved');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    // On since 07:30 with a 23:00 scan time; today's scan has not run.
+    await store.saveSettings({ enabled: true, strategies: ['mobile'], timeIst: '23:00' }, 'test', clock);
+    // 10:30: the scan time moves to 07:00. The next tick starts today's scan; 07:00 + 3 hours has passed.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await store.saveSettings({ timeIst: '07:00' }, 'test', clock);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(day)).map((opened) => opened.title);
+    expect((await store.run(day))?.status).toBe('running');
+    expect(mine()).toEqual([]);
+    // 13:30, 3 hours after it started, still stuck: late.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(mine()).toEqual([`Daily scan late: ${day} stuck at 0 of 1 items`]);
+  });
+
+  it('opens no alert for a run that finished on time and was reopened later by a second run (review #4)', async () => {
+    await onlyPage('reopened');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // Finished at 08:00, well before the 10:00 deadline.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', firstFinishedAt: clock });
+    // At 14:00 a late second run reopens it, as Retry does: running again, past the deadline.
+    clock = new Date(clock.getTime() + 6 * HOUR);
+    const [day] = await store.items(scanId);
+    const { _id, ...copy } = day!;
+    await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', finishedAt: null, reopenedAt: clock });
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+  });
+
+  it('still alerts for a run reopened before its deadline that then hangs (code review #2)', async () => {
+    await onlyPage('reopened-early');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    // Finished at 08:00, then reopened at 08:30 (before the 10:00 deadline) by a second run that never runs.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    const [day] = await store.items(scanId);
+    const { _id, ...copy } = day!;
+    await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
+    // 10:30: still running past the deadline. Before the fix, finishing on time excused it all day.
+    clock = new Date(clock.getTime() + 2 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+      `Daily scan late: ${scanId} waiting on 1 second run`,
+    ]);
+  });
+
+  it('judges an empty run started again as a new scan, so it alerts if it then hangs (code review #3)', async () => {
+    await onlyPage('restart-empty');
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    // An empty run (no page was on, as older code made them) finished at 07:30, before the 10:00 deadline.
+    const scanId = istDate(clock);
+    await store.createScan(scanId, [], 'schedule', 'test', clock);
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', total: 0, firstFinishedAt: clock });
+    // 08:00: a page is on and Run now starts it again. Its empty finish goes with it.
+    clock = new Date(clock.getTime() + 0.5 * HOUR);
+    expect(await scan.runNow('test')).toMatchObject({ started: true, scanId });
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', total: 1, firstFinishedAt: null, reopenedAt: null });
+    // 11:00, still stuck: late. Before the fix the empty finish at 07:30 excused it all day.
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId)).map((opened) => opened.title)).toEqual([
+      `Daily scan late: ${scanId} stuck at 0 of 1 items`,
+    ]);
+    // It finishes: the first finish is recorded again.
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    expect(await store.run(scanId)).toMatchObject({ status: 'done', firstFinishedAt: clock });
+  });
+
+  it('posts the closing comment once when closing the alert fails and is tried again (code review #1)', async () => {
+    await onlyPage('stall-close-retry');
+    await scanOn();
+    // This alert's issue gets a number of its own, and only its close fails (twice): other days' alerts left
+    // open in the shared test database are closed by these ticks too, and must not use up the failures.
+    const own = randomInt(1_000_000, 2_000_000);
+    let closeFailures = 2;
+    class FlakyClose extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        await super.open(title, body, labels, assignees);
+        return { number: own, url: `https://github.com/test/psi-api/issues/${own}` };
+      }
+      override async close(number: number) {
+        if (number === own && closeFailures > 0) {
+          closeFailures -= 1;
+          throw new Error('GitHub 502');
+        }
+        return super.close(number);
+      }
+    }
+    const issues = new FlakyClose();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((issue) => issue.title.includes(scanId))).toHaveLength(1);
+    const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+    await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    // The first close fails. The next minute does not try again: the close lease holds for 10 minutes (PR #25 review).
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(closeFailures).toBe(1);
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(closeFailures).toBe(1);
+    // Once the lease ends it is tried again (and fails), then again, and closes: one comment, not three.
+    for (let n = 0; n < 2; n++) {
+      clock = new Date(clock.getTime() + 11 * 60_000);
+      await scan.tick();
+    }
+    expect(closeFailures).toBe(0);
+    expect(issues.closed.filter((number) => number === own)).toHaveLength(1);
+    expect(issues.comments.filter((comment) => comment.number === own)).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
+  it('judges a late-started run by its own deadline, finished on time or not, after a Retry or a late second run (PR #25 review)', async () => {
+    // Scan time 07:00, 3 hours, the run started at 09:00: its own deadline is 12:00, not 10:00.
+    const cases = [
+      // Finished at 11:00, before its own deadline, reopened at 12:30: on time, no alert (before: a false alert).
+      { reopen: 'retry', finishAt: 3.5, reopenAt: 5, checkAt: 5.1, alert: false },
+      { reopen: 'second run', finishAt: 3.5, reopenAt: 5, checkAt: 5.1, alert: false },
+      // Finished at 09:45, reopened at 11:00, before its own deadline, and hangs: late at 12:00 (before: no alert).
+      { reopen: 'retry', finishAt: 2.25, reopenAt: 3.5, checkAt: 4.6, alert: true },
+      { reopen: 'second run', finishAt: 2.25, reopenAt: 3.5, checkAt: 4.6, alert: true },
+    ] as const;
+    for (const [n, step] of cases.entries()) {
+      await onlyPage(`late-start-${n}`);
+      const issues = new FakeIssues();
+      const scan = scanWith(issues);
+      await scanOn();
+      // 07:30 is the test clock's time of day: 09:00 is 1.5 hours on.
+      const morning = clock.getTime();
+      const at = (hoursAfter730: number) => new Date(morning + hoursAfter730 * HOUR);
+      clock = at(1.5);
+      const { scanId } = await scan.runNow('test');
+      clock = at(step.finishAt);
+      for (;;) {
+        const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+        if (!item) break;
+        if (step.reopen === 'retry') await store.failItem(item, scan.owner, 'PSI timed out', MAX_TRIES, clock);
+        else await scan.record(item, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+      }
+      await store.finishRunIfDone(scanId, clock);
+      expect(await store.run(scanId)).toMatchObject({ status: 'done', firstFinishedAt: clock });
+      clock = at(step.reopenAt);
+      if (step.reopen === 'retry') {
+        expect(await scan.retryToday('test')).toMatchObject({ items: 1 });
+      } else {
+        const [day] = await store.items(scanId);
+        const { _id, ...copy } = day!;
+        await store.addItem({ ...copy, kind: 'confirm', status: 'queued', order: 100_000, reportId: null, finishedAt: null, createdAt: clock });
+      }
+      expect(await store.run(scanId)).toMatchObject({ status: 'running', reopenedAt: clock });
+      clock = at(step.checkAt);
+      await scan.tick();
+      const mine = issues.opened.filter((opened) => opened.title.includes(scanId));
+      expect({ ...step, alerts: mine.length }).toEqual({ ...step, alerts: step.alert ? 1 : 0 });
+      // The issue names the run's own deadline.
+      if (step.alert) expect(mine[0]!.body).toContain(`was not done by ${scanId} 12:00 IST, 3 hours after it started.`);
+      // The next case, on the next day.
+      clock = new Date(morning + DAY);
+    }
+  });
+
+  it('keeps the claim when GitHub may have made the issue, and records that issue instead of opening another (PR #25 review)', async () => {
+    await onlyPage('lost-reply');
+    await scanOn();
+    // GitHub makes the issue, then the reply is lost (a 502 after the write).
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (lose-- > 0) throw new Error('GitHub POST /issues: 502 Bad Gateway');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine()).toHaveLength(1);
+    // The next minutes open nothing: the claim is kept, not given back (before: one more issue every minute).
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(mine()).toHaveLength(1);
+    // Once the claim ends, the issue GitHub made is found and recorded, and no second one opens.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    expect(mine()).toHaveLength(1);
+    const number = 101 + issues.opened.indexOf(mine()[0]!);
+    expect((await store.openAlerts()).find((alert) => alert.scanId === scanId)).toMatchObject({ issueNumber: number });
+    expect(logs).toContain(`daily scan ${scanId}: found late-scan issue #${number} from an earlier try, and recorded it`);
+  });
+
+  /** Finishes a run's items now, each with a good result. */
+  const finishRun = async (scan: DailyScan, scanId: string) => {
+    for (;;) {
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      if (!item) break;
+      await scan.record(item, { reportId: `stale-${scanId}`, metrics: metrics(90) });
+    }
+    await store.finishRunIfDone(scanId, clock);
+  };
+
+  it('closes the issue of an alert whose reply was lost when its scan then finished within the claim (PR #25 follow-up)', async () => {
+    await onlyPage('stale-alert-made');
+    await scanOn();
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (lose-- > 0) throw new Error('GitHub POST /issues: no answer in 30 s');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    // Made on GitHub, but the alert stays opening.
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // The scan finishes within the claim: the open check no longer retakes it.
+    clock = new Date(clock.getTime() + 5 * 60_000);
+    await finishRun(scan, scanId);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Once the claim ends, the issue is found, recorded and closed with its comment.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    const number = issues.base + 1;
+    expect(await store.alert(scanId)).toMatchObject({ state: 'closed', issueNumber: number });
+    expect(issues.closed).toContain(number);
+    expect(issues.comments.find((comment) => comment.number === number)?.body).toContain(`The scan for ${scanId} finished`);
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+  });
+
+  it('records a found issue only while the alert is still opening (item 5 self-review #5)', async () => {
+    const day = istDate(clock);
+    await store.claimAlert(day, clock, 10 * 60_000);
+    await store.markAlertDropped(day, clock);
+    // Another process closed it meanwhile: a late recording leaves it closed.
+    await store.markAlertOpen(day, 7, 'https://github.com/test/psi-api/issues/7', clock, true);
+    expect(await store.alert(day)).toMatchObject({ state: 'closed', issueNumber: null });
+  });
+
+  it('closes, with no issue, an alert that never opened once its scan finished, and keeps one whose scan still runs (PR #25 follow-up)', async () => {
+    await onlyPage('stale-alert-none');
+    await scanOn();
+    class Refused extends FakeIssues {
+      override async open(): Promise<never> {
+        throw new GitHubError(403, 'GitHub POST /issues: 403 Resource not accessible by integration');
+      }
+    }
+    const issues = new Refused();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Still running past the claim: left for the open check, which tries again.
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'opening' });
+    // Finished: once the claim ends, nothing is found, and the alert closes with no issue.
+    await finishRun(scan, scanId);
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(await store.alert(scanId)).toMatchObject({ state: 'closed', issueNumber: null });
+    expect(issues.closed.filter((number) => number > issues.base)).toEqual([]);
+  });
+
+  it('closes the alert of an issue gone on GitHub (410), on the comment or the close, instead of trying it for good', async () => {
+    // The comment answers 410 (deleted); or the comment is posted and the close answers 410 (Issues turned off),
+    // which closes the alert too, with GitHub's reason in the log (code review #2, #5).
+    const cases = [
+      { gone: 'comment', reason: '410 This issue was deleted' },
+      { gone: 'close', reason: '410 Issues are disabled for this repo' },
+    ] as const;
+    const morning = clock.getTime();
+    for (const [n, step] of cases.entries()) {
+      clock = new Date(morning + n * DAY);
+      await onlyPage(`gone-issue-${n}`);
+      await scanOn();
+      const own = randomInt(1_000_000, 2_000_000);
+      class Gone extends FakeIssues {
+        override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+          await super.open(title, body, labels, assignees);
+          return { number: own, url: `https://github.com/test/psi-api/issues/${own}` };
+        }
+        override async comment(number: number, body: string) {
+          if (number === own && step.gone === 'comment') throw new GitHubError(410, `GitHub POST /issues/${own}/comments: ${step.reason}`);
+          return super.comment(number, body);
+        }
+        override async close(number: number) {
+          if (number === own && step.gone === 'close') throw new GitHubError(410, `GitHub PATCH /issues/${own}: ${step.reason}`);
+          return super.close(number);
+        }
+      }
+      const issues = new Gone();
+      const scan = scanWith(issues);
+      const { scanId } = await scan.runNow('test');
+      clock = new Date(clock.getTime() + 3 * HOUR);
+      await scan.tick();
+      expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(scanId);
+      const item = await store.claim(scanId, scan.owner, clock, LEASE_MS);
+      await scan.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+      await store.finishRunIfDone(scanId, clock);
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+      expect({ ...step, open: (await store.openAlerts()).some((alert) => alert.scanId === scanId) }).toEqual({ ...step, open: false });
+      expect(issues.closed).not.toContain(own);
+      expect(issues.comments.filter((comment) => comment.number === own)).toHaveLength(step.gone === 'close' ? 1 : 0);
+      expect(logs.find((line) => line.startsWith(`daily scan ${scanId}: late-scan issue #${own} is gone on GitHub`))).toContain(`${step.reason}); alert closed`);
+    }
+  });
+
+  it('keeps the claim when GitHub refuses the issue too, and tries again after 10 minutes, not every minute (item 5 code review #2)', async () => {
+    await onlyPage('refused');
+    await scanOn();
+    let refuse = 1;
+    class Refuses extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        if (refuse-- > 0) throw new GitHubError(403, 'GitHub POST /issues: 403 Resource not accessible by integration');
+        return super.open(title, body, labels, assignees);
+      }
+    }
+    const issues = new Refuses();
+    const scan = scanWith(issues);
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    expect(issues.opened).toHaveLength(0);
+    expect(refuse).toBe(0);
+    // The next minutes do not ask GitHub again.
+    for (let n = 0; n < 3; n++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await scan.tick();
+    }
+    expect(refuse).toBe(0);
+    expect(issues.opened).toHaveLength(0);
+    // Once the claim ends: no issue found, so it opens one.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toHaveLength(1);
+  });
+
+  it('records an issue whose record failed twice when its claim is retaken, instead of opening a second (PR #25 review)', async () => {
+    await onlyPage('record-lost');
+    let failures = 2;
+    class LosesRecord extends ScanStore {
+      override async markAlertOpen(scanId: string, issueNumber: number, issueUrl: string, now: Date) {
+        if (failures-- > 0) throw new Error('connection reset');
+        return super.markAlertOpen(scanId, issueNumber, issueUrl, now);
+      }
+    }
+    const lossy = new LosesRecord((store as unknown as { settingsName: string }).settingsName);
+    const issues = new FakeIssues();
+    const scan = new DailyScan({ store: lossy, reports: new FileStore(dir), issues, publicUrl: 'https://ui.test', log, now: () => clock, fetchImpl, sleepImpl: async () => {} });
+    scan.wake = () => undefined;
+    await scanOn();
+    const { scanId } = await scan.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await scan.tick();
+    const mine = () => issues.opened.filter((opened) => opened.title.includes(scanId));
+    expect(mine()).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+    // 11 minutes on: the claim is retaken, the issue found and recorded; still one issue.
+    clock = new Date(clock.getTime() + 11 * 60_000);
+    await scan.tick();
+    expect(mine()).toHaveLength(1);
+    expect((await store.openAlerts()).find((alert) => alert.scanId === scanId)).toMatchObject({ issueNumber: 101 });
+  });
+
+  it('wakes the worker before the late-scan check, and runs one check at a time while GitHub hangs (PR #25 review)', async () => {
+    await onlyPage('hung-github');
+    await scanOn();
+    let answer: () => void = () => undefined;
+    let opens = 0;
+    class Hangs extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        opens += 1;
+        await new Promise<void>((resolve) => (answer = resolve));
+        return super.open(title, body, labels, assignees);
+      }
+    }
+    const issues = new Hangs();
+    const scan = scanWith(issues);
+    let woken = 0;
+    scan.wake = () => void (woken += 1);
+    await scan.runNow('test');
+    woken = 0;
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    const first = scan.tick();
+    // Wait until the check is inside GitHub's call.
+    for (let n = 0; n < 200 && opens === 0; n++) await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(opens).toBe(1);
+    // The worker was woken before the check, not after GitHub answers.
+    expect(woken).toBe(1);
+    // A tick while the check still waits: it wakes the worker and skips its own check.
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(woken).toBe(2);
+    expect(opens).toBe(1);
+    answer();
+    await first;
+    expect(issues.opened).toHaveLength(1);
+  });
+
+  it('lets one of two closers post the closing comment and close the alert (PR #25 review)', async () => {
+    await onlyPage('two-closers');
+    await scanOn();
+    // A slow GitHub: each comment takes a moment, so both closers are inside the close at once.
+    class Slow extends FakeIssues {
+      override async comment(number: number, body: string) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return super.comment(number, body);
+      }
+    }
+    const issues = new Slow();
+    const one = scanWith(issues, `closer-a-${tag}`);
+    const two = scanWith(issues, `closer-b-${tag}`);
+    const { scanId } = await one.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await one.tick();
+    const item = await store.claim(scanId, one.owner, clock, LEASE_MS);
+    await one.record(item!, { reportId: `scan-${scanId}`, metrics: metrics(90) });
+    await store.finishRunIfDone(scanId, clock);
+    clock = new Date(clock.getTime() + 60_000);
+    await Promise.all([one.tick(), two.tick()]);
+    expect(issues.comments.filter((comment) => comment.body.startsWith(`The scan for ${scanId} finished`))).toHaveLength(1);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).not.toContain(scanId);
+  });
+
+  it('says once a day which late-scan issues stay open while the issue flow is off (PR #25 review)', async () => {
+    await onlyPage('left-open');
+    await scanOn();
+    const on = scanWith(new FakeIssues());
+    const { scanId } = await on.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await on.tick();
+    // The flow off and the scan switched off too: still said, once a day (item 5 code review #3).
+    await store.saveSettings({ enabled: false }, 'test', clock);
+    const off = scanWith(null);
+    await off.tick();
+    clock = new Date(clock.getTime() + 60_000);
+    await off.tick();
+    const lines = logs.filter((line) => line.includes('late-scan issue(s) still open') && line.includes('close them by hand'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)');
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(scanId);
+  });
+
+  it('records when the scan is switched on only on the switch from off to on, also on a first save (code review #5)', async () => {
+    // Its own settings, never saved: the first save switching it on inserts them with enabledAt.
+    const fresh = new ScanStore(`test-${randomBytes(4).toString('hex')}-switch`);
+    const first = clock;
+    await fresh.saveSettings({ enabled: true, timeIst: '07:00' }, 'test', first);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, enabledAt: first });
+    // On already: another save, or sending "on" again, keeps the first time.
+    clock = new Date(clock.getTime() + HOUR);
+    await fresh.saveSettings({ timeIst: '08:00' }, 'test', clock);
+    await fresh.saveSettings({ enabled: true }, 'test', clock);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, timeIst: '08:00', enabledAt: first });
+    // Off, then on again: a new time.
+    await fresh.saveSettings({ enabled: false }, 'test', clock);
+    clock = new Date(clock.getTime() + HOUR);
+    await fresh.saveSettings({ enabled: true }, 'test', clock);
+    expect(await fresh.settings()).toMatchObject({ enabled: true, enabledAt: clock });
+  });
+
+  it('keeps a "did not start" alert opened after midnight open until its window ends (code review #1)', async () => {
+    await onlyPage('not-started-late');
+    await update<ScanPage>('PSI-API-test', SCAN_COLLECTIONS.pages, { active: true }, { active: false }, { multi: true });
+    await scanOn();
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const day = istDate(clock);
+    // The server was down all of day D and comes back at 02:00 IST the next morning: D's window (to 10:00) is open.
+    clock = new Date(clock.getTime() + 18.5 * HOUR);
+    await scan.tick();
+    expect(issues.opened.filter((opened) => opened.title === `Daily scan late: ${day} did not start`)).toHaveLength(1);
+    const closing = `No scan ran for ${day}. Closing; the next day's scan starts at its scan time.`;
+    // A minute later it stays open: before the fix it closed here, at the first tick after midnight.
+    clock = new Date(clock.getTime() + 60_000);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === closing)).toBe(false);
+    expect((await store.openAlerts()).map((alert) => alert.scanId)).toContain(day);
+    // Once D's window ends (10:00 the next morning), it closes.
+    clock = new Date(clock.getTime() + 8.5 * HOUR);
+    await scan.tick();
+    expect(issues.comments.some((comment) => comment.body === closing)).toBe(true);
+  });
+
+  it('opens no alert with the scan off, and only logs once with the issue flow off (item 4)', async () => {
+    await onlyPage('stall-off');
+    const issues = new FakeIssues();
+    const off = scanWith(issues);
+    const { scanId } = await off.runNow('test');
+    clock = new Date(clock.getTime() + 3 * HOUR);
+    await off.tick();
+    expect(issues.opened.filter((opened) => opened.title.includes(scanId))).toEqual([]);
+    // On, but no GitHub token: one warning for the day, not one a minute.
+    await scanOn();
+    const quiet = scanWith(null);
+    await quiet.tick();
+    await quiet.tick();
+    const late = logs.filter((line) => line.includes(`daily scan ${scanId}: the scan is not done 3 hours after its scan time`));
+    expect(late).toHaveLength(1);
+    // It names why the flow is off (here no token; a malformed GITHUB_ISSUES_REPO is named as itself).
+    expect(late[0]).toContain('the perf issue flow is off (GITHUB_ISSUES_TOKEN is not set)');
+  });
+
   it('assigns a drop issue to the owner and links the website changes from the last good day (item 1)', async () => {
     await onlyPage('owner-window');
     const issues = new FakeIssues('perf-owner');
@@ -580,6 +1285,12 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     // The real path for the version (item 6): a real PSI response (Lighthouse 13.6.0) through runReport carries
     // the median run's version in the saved report, and the scan files the day under it.
     expect(report!.environment.lighthouseVersion).toBe('13.6.0');
+    // Item 5: the scan's report is tagged at save, so the report list (no search) leaves it out by default.
+    // A search by its id would find it on purpose (review #9), so the plain list is what is checked.
+    expect(report!.source).toBe('scan');
+    const listed = (await new FileStore(dir).listSummaries()).map((summary) => summary.reportId);
+    expect(listed).not.toContain(item!.reportId);
+    expect((await new FileStore(dir).listSummaries({ scans: true })).map((summary) => summary.reportId)).toContain(item!.reportId);
     expect(item!.lighthouseVersion).toBe('13.6.0');
     expect(await store.run(scanId)).toMatchObject({ status: 'done', done: 1, failed: 0 });
   });
@@ -642,6 +1353,124 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     expect(issues.comments[0]!.body).toContain('Back at the baseline for 2 days in a row');
     expect(issues.closed).toEqual([101]);
     expect(await store.openIssue(url, 'mobile')).toBeNull();
+  });
+
+  it('shows one past scan day by date, with the issue open that day, and steps to the days around it', async () => {
+    const url = await onlyPage('by-date');
+    const issues = new FakeIssues();
+    const scan = scanWith(issues);
+    const first = await scanDay(scan, 0, 90);
+    const second = await scanDay(scan, 1, 91);
+    const third = await scanDay(scan, 1, 89);
+    const dropDay = await scanDay(scan, 1, 70, 72);
+    await scanDay(scan, 1, 86);
+    // The second good day closes the issue, at 01:30 IST: before 05:30 IST, so the close falls on the UTC day
+    // before, and a day start taken in UTC would drop the issue from its own day (code review 1, #7).
+    clock = new Date(clock.getTime() + DAY - 6 * 60 * 60 * 1000);
+    const closeDay = await scanDay(scan, 0, 88);
+    expect(issues.closed).toEqual([101]);
+    const after = await scanDay(scan, 1, 90);
+    // A page turned on after these days: no past day lists it (code review 1, #7).
+    await store.addPage(`${url}-later`, 'A', 'test', clock);
+    // The page moves to group B after these days: they keep it in A, the group they measured it in (code review 5, #2).
+    const page = (await store.pages()).find((entry) => entry.url === url)!;
+    await store.updatePage(String(page._id), { group: 'B' }, 'test', clock);
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const day = async (date: string) => {
+      const response = await app.inject({ method: 'GET', url: `/scan/day/${date}` });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    // While the issue still has its real close, 01:30 IST on the close day (20:00 UTC the day before): the
+    // close day lists it, which a day start taken in UTC would not (code review 1, #7; kept by the
+    // regression check of code review 6).
+    // The day's own scan closed it: shown as closed, not as open (code review 8, #3).
+    expect((await day(closeDay)).results[0].mobile.issue).toMatchObject({ issueNumber: 101, closed: true });
+    // Then its close moved to 01:00 IST on the last day, after its midnight but before its scan started at
+    // 01:30, as the day before's scan running late would close it: the last day's view leaves it out,
+    // since its own scan never saw it open (code review 6, #2). The close day still shows it (below).
+    const lastStart = new Date((await store.run(after))!.startedAt);
+    await update('PSI-API-test', SCAN_COLLECTIONS.issues, { url, strategy: 'mobile', issueNumber: 101 }, { closedAt: new Date(lastStart.getTime() - 30 * 60 * 1000) });
+
+    // A day before the issue: its own scores and report, no issue, and the next scan day.
+    const one = await day(first);
+    expect(one).toMatchObject({ date: first, today: after, run: { scanId: first, status: 'done', total: 1, done: 1, failed: 0 } });
+    expect(one.days.next).toBe(second);
+    expect(one.results).toEqual([expect.objectContaining({ url, group: 'A', desktop: null })]);
+    expect(one.results[0].mobile).toMatchObject({ status: 'done', score: 90, reportId: `scan-${first}`, issue: null });
+
+    // The drop day: confirmed by its second run, with the issue that day opened.
+    const drop = await day(dropDay);
+    expect(drop.days).toMatchObject({ previous: third });
+    expect(drop.results[0].mobile).toMatchObject({ score: 70, drop: true, confirmStatus: 'done', issue: { issueNumber: 101 } });
+    expect(drop.results[0].mobile.issue.closed).toBeUndefined();
+    // With its close moved past the close day's scan, the close day shows it open (it was, when that day's
+    // results were final), and the day after leaves it out.
+    const closeDayIssue = (await day(closeDay)).results[0].mobile.issue;
+    expect(closeDayIssue).toMatchObject({ issueNumber: 101 });
+    expect(closeDayIssue.closed).toBeUndefined();
+    expect((await day(after)).results[0].mobile.issue).toBeNull();
+
+    // A day with no scan: no run, no rows, and the scan days around it.
+    const before = new Date(Date.parse(`${first}T00:00:00Z`) - DAY).toISOString().slice(0, 10);
+    expect(await day(before)).toMatchObject({ run: null, results: [], days: { next: first } });
+    // A run with no items two days before (no page was on): no scan, so the days around it skip it (code review 8, #4).
+    const emptyDay = new Date(Date.parse(`${first}T00:00:00Z`) - 2 * DAY).toISOString().slice(0, 10);
+    await atomicUpsert('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId: emptyDay }, { status: 'done', trigger: 'schedule', startedBy: 'scheduler', startedAt: clock, finishedAt: clock, total: 0, done: 0, failed: 0 });
+    expect((await day(before)).days.previous).not.toBe(emptyDay);
+    expect((await day(first)).days.previous).not.toBe(emptyDay);
+    expect(await day(nextDay(after))).toMatchObject({ run: null, results: [], days: { previous: after, next: null } });
+
+    // Not a real day.
+    for (const bad of ['2026-02-30', '2026-1-01', 'today']) {
+      const response = await app.inject({ method: 'GET', url: `/scan/day/${bad}` });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe('BAD_DATE');
+    }
+
+    // The live view names the scan day before the one it shows, also on a day whose scan has not run
+    // yet: it then shows the last scan, and its day picker names that day (code review #2).
+    expect((await app.inject({ method: 'GET', url: '/scan' })).json().days).toMatchObject({ previous: closeDay });
+    clock = new Date(clock.getTime() + DAY);
+    expect((await app.inject({ method: 'GET', url: '/scan' })).json()).toMatchObject({ today: nextDay(after), lastRun: { scanId: after }, days: { previous: closeDay } });
+    await app.close();
+  });
+
+  it("counts a past day's done and failed from its items while it runs, not the run's stored totals (code review 2, #1)", async () => {
+    const urls = [await onlyPage('day-counts')];
+    // Three pages: one measured, one cut off mid-measurement, one never claimed (still queued).
+    for (const n of [2, 3]) {
+      urls.push(`https://www.guvi.in/scan-test-${tag}-day-counts-${n}`);
+      await store.addPage(urls[urls.length - 1]!, 'A', 'test', clock);
+    }
+    const scan = scanWith(null, `day-counts-${tag}`);
+    const { scanId } = await scan.runNow('test');
+    // One of the two items measured; the other still queued, so the run is still running.
+    const item = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+    await scan.record(item, { reportId: `counts-${scanId}`, metrics: metrics(90) });
+    // The other mid-measurement, as a crash would leave it.
+    const cut = (await store.claim(scanId, scan.owner, clock, LEASE_MS))!;
+    const waiting = urls.find((url) => url !== item.url && url !== cut.url)!;
+    expect(await store.run(scanId)).toMatchObject({ status: 'running', done: 0 });
+    const app = buildServer({ store: new FileStore(dir), scan });
+    await app.ready();
+    const day = (await app.inject({ method: 'GET', url: `/scan/day/${scanId}` })).json();
+    expect(day.run).toMatchObject({ status: 'running', total: 3, done: 1, failed: 0 });
+    const cellOf = (answer: { results: Array<{ url: string; mobile: { status: string } }> }, url: string) => answer.results.find((row) => row.url === url)!.mobile.status;
+    expect(cellOf(day, cut.url)).toBe('running');
+    expect(cellOf(day, waiting)).toBe('queued');
+    // The next day's scan stops this one: the item it left mid-measurement shows as skipped, not running
+    // for good (code review 5, #3). Stored as it was.
+    await update('PSI-API-test', SCAN_COLLECTIONS.runs, { scanId }, { status: 'stopped', finishedAt: clock });
+    const stopped = (await app.inject({ method: 'GET', url: `/scan/day/${scanId}` })).json();
+    expect(stopped.run).toMatchObject({ status: 'stopped', done: 1 });
+    expect(cellOf(stopped, cut.url)).toBe('skipped');
+    expect(cellOf(stopped, item.url)).toBe('done');
+    // Queued under a stopped run, no worker will serve it: skipped too (code review 6, #5).
+    expect(cellOf(stopped, waiting)).toBe('skipped');
+    expect((await store.items(scanId)).find((entry) => entry.url === cut.url)!.status).toBe('running');
+    await app.close();
   });
 
   it('counts good days only when they follow each other (code review #5)', async () => {
@@ -910,6 +1739,53 @@ describe.skipIf(!hasMongo)('the daily scan on the dev MongoDB', { timeout: 120_0
     });
     expect(await store.items(scanId)).toMatchObject([{ kind: 'confirm', status: 'skipped' }]);
     expect(await store.run(scanId)).toMatchObject({ status: 'stopped' });
+  });
+
+  it('records a speed-drop issue GitHub made although its reply was lost, instead of opening a second (item 5 code review #1)', async () => {
+    const url = await onlyPage('drop-lost-reply');
+    let lose = 1;
+    class LostReply extends FakeIssues {
+      override async open(title: string, body: string, labels: string[], assignees?: string[]) {
+        const opened = await super.open(title, body, labels, assignees);
+        if (lose-- > 0) throw new Error('GitHub POST /issues: no answer in 30 s');
+        return opened;
+      }
+    }
+    const issues = new LostReply();
+    // Numbers no other test's record in the shared database holds.
+    issues.base = randomInt(1_000_000, 2_000_000);
+    const scan = scanWith(issues, `drop-lost-reply-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    // Made on GitHub, but not recorded.
+    expect(issues.opened).toHaveLength(1);
+    expect(await store.openIssue(url, 'mobile')).toBeNull();
+    // The next bad day finds that issue and records it: still one issue.
+    await scanDay(scan, 1, 60);
+    expect(issues.opened).toHaveLength(1);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: issues.base + 1 });
+  });
+
+  it('does not take another host\'s open issue for the same path as this page\'s (item 4 code review, 15 Dec #1)', async () => {
+    const url = await onlyPage('drop-other-host');
+    const other = new URL(url);
+    other.host = 'other-host.test';
+    const issues = new FakeIssues();
+    issues.base = randomInt(1_000_000, 2_000_000);
+    // The other host's page has an open drop issue whose title shows the same path.
+    const theirs = await issues.open(`Speed drop: ${new URL(url).pathname}${new URL(url).search} (mobile), 90 → 60`, 'body', ['perf-drop']);
+    await store.addIssue({ url: other.href, strategy: 'mobile', issueNumber: theirs.number, issueUrl: theirs.url, state: 'open', openedAt: clock, closedAt: null, openScanId: istDate(clock), baseline: { score: 90, lcp: null, tbt: null, cls: null, fcp: null, speedIndex: null, verdict: 'PASS', reportId: null, days: 3 }, goodDays: 0, lastGoodScanId: null });
+    const scan = scanWith(issues, `drop-other-host-${tag}`);
+    await scanDay(scan, 0, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 90);
+    await scanDay(scan, 1, 60);
+    // This page gets its own issue; the other page keeps its own.
+    expect(issues.opened).toHaveLength(2);
+    expect(await store.openIssue(url, 'mobile')).toMatchObject({ issueNumber: theirs.number + 1 });
+    expect(await store.openIssue(other.href, 'mobile')).toMatchObject({ issueNumber: theirs.number });
   });
 
   it('lets go of an issue closed by hand on GitHub, so a later drop opens a new one (fourth review #1)', async () => {
