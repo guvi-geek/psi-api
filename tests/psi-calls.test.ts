@@ -90,6 +90,26 @@ describe('the daily PSI call count in /health and the measurements', () => {
     expect((await app.inject({ method: 'GET', url: '/health' })).json()).toMatchObject({ psiCallsToday: 4, psiDailyQuota: 40_000 });
     await app.close();
   });
+
+  it('logs a count that cannot be read, at most every 10 minutes, and the read never rejects, also when the log throws (code review 19 Dec #6)', async () => {
+    const noDatabase = () => {
+      throw new Error('no database');
+    };
+    const warnings: string[] = [];
+    const broken = new PsiCallCounter({ warn: (message) => warnings.push(message), db: noDatabase });
+    await broken.refresh();
+    await broken.refresh();
+    expect(warnings).toEqual(["could not read today's PSI call count: no database"]);
+    expect(broken.today()).toBeNull();
+    // At start the server's logger is not made yet: the read still resolves.
+    const early = new PsiCallCounter({
+      warn: () => {
+        throw new ReferenceError("Cannot access 'app' before initialization");
+      },
+      db: noDatabase,
+    });
+    await expect(early.refresh()).resolves.toBeUndefined();
+  });
 });
 
 describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
@@ -149,6 +169,25 @@ describe.skipIf(!hasMongo)('PsiCallCounter on the dev MongoDB', () => {
     await one.refresh();
     expect(one.today()).toBe(2);
     expect(warnings).toEqual([]);
+  });
+
+  it('keeps the copy in memory at the stored count when a read and this process\'s calls cross (code review 19 Dec #5)', async () => {
+    clock = new Date(clock.getTime() + 2 * DAY);
+    const one = new PsiCallCounter({ warn: () => undefined, now: () => clock });
+    const two = new PsiCallCounter({ warn: () => undefined, now: () => clock });
+    await one.refresh();
+    await two.add(clock);
+    // A read and this process's calls at once, in both orders: the copy ends at the stored count, not one off.
+    for (let n = 0; n < 5; n++) {
+      await Promise.all([one.refresh(), one.add(clock)]);
+      await Promise.all([one.add(clock), one.refresh()]);
+    }
+    expect(one.today()).toBe(11);
+    expect(await one.calls()).toBe(11);
+    // Another process's calls show with this process's next call too, not only with the next read.
+    await two.add(clock);
+    await one.add(clock);
+    expect(one.today()).toBe(13);
   });
 
   it('logs a failed count once, never throws from count(), and answers null when the count cannot be read', async () => {

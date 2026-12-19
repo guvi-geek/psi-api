@@ -109,9 +109,10 @@ export async function update<T extends Document>(
 }
 
 /**
- * Adds to counters (`$inc`). Beside them, `set` fields are written as given and `max` fields only when
+ * Adds to counters (`$inc`) in one document. Beside them, `set` fields are written as given and `max` fields only when
  * larger than the stored value (`$max`), so a time written by writes that land out of order never goes
- * back. With upsert, a missing document starts from 0.
+ * back. With upsert, a missing document starts from 0. Returns the document as it is after the change (null when
+ * nothing matched without upsert), so a caller has the counter's new value without a second read.
  */
 export async function increment<T extends Document>(
   db: string,
@@ -125,7 +126,7 @@ export async function increment<T extends Document>(
   const change: Document = { $inc: inc };
   if (fields.set && Object.keys(fields.set).length > 0) change.$set = fields.set;
   if (fields.max && Object.keys(fields.max).length > 0) change.$max = fields.max;
-  return collection<T>(db, name).updateOne(filter, change, { upsert: options.upsert ?? false });
+  return collection<T>(db, name).findOneAndUpdate(filter, change, { upsert: options.upsert ?? false, returnDocument: 'after' });
 }
 
 /** guvi-unified's atomicUpsert: `data` only when the document is new, `setFields` always. */
