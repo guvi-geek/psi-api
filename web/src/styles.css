@@ -137,17 +137,11 @@ a:hover {
   padding: 0;
   border: 0;
 }
-/* The PSI call count's label: short where the run form needs the width. */
-.psi-calls-short {
-  display: none;
-}
-@media (max-width: 1150px) {
-  .psi-calls-long {
-    display: none;
-  }
-  .psi-calls-short {
-    display: inline;
-  }
+/* A badge in two lines (the PSI call count: its label, the count under it), narrow beside the run form. */
+.badge-lines {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
 }
 
 .sidebar {
