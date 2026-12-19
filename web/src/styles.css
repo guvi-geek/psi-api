@@ -2108,6 +2108,10 @@ a.tab:hover {
   gap: 16px;
   margin-bottom: 16px;
 }
+/* Settings and Last scan before /scan answers: about their loaded height (see ScanLoading). */
+.scan-loading > .panel {
+  min-height: 280px;
+}
 /* Results and Pages: the same padding as Settings and Last scan, unlike the report's edge-to-edge tables. */
 .scan .table-panel {
   margin-bottom: 16px;

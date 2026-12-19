@@ -16,6 +16,45 @@ import { Settings } from './scan/settings-panel';
  */
 
 const REFRESH_MS = 20_000;
+/**
+ * While the first answer is on its way, the Results frame keeps about the room its rows will take: the table's head,
+ * then about a loaded row's height per page on group A's tab (rows with long errors are taller).
+ */
+const LOADING_HEAD_PX = 144;
+const LOADING_ROW_PX = 92;
+/** Rows to keep room for while the page list is not in yet either: about the usual count of key pages on group A. */
+const LOADING_ROWS_GUESS = 5;
+
+/**
+ * Settings, Last scan and Results while /scan is still on its way (the page list below usually comes first): their
+ * frames and headings at about their loaded size, so they fill in where they stand instead of pushing the page list down.
+ */
+function ScanLoading({ rows }: { rows: number | undefined }) {
+  const loading = (
+    <p className="loading-line">
+      <span className="spinner spinner-small" aria-hidden="true" />
+      Loading
+    </p>
+  );
+  return (
+    <>
+      <div className="scan-top scan-loading">
+        <div className="panel" aria-busy="true">
+          <h2 className="panel-title">Settings</h2>
+          {loading}
+        </div>
+        <div className="panel" aria-busy="true">
+          <h2 className="panel-title">Last scan</h2>
+          {loading}
+        </div>
+      </div>
+      <div className="panel table-panel" aria-busy="true" style={{ minHeight: LOADING_HEAD_PX + (rows ?? LOADING_ROWS_GUESS) * LOADING_ROW_PX }}>
+        <h2 className="panel-title">Results</h2>
+        {loading}
+      </div>
+    </>
+  );
+}
 
 export function ScanView() {
   const [version, setVersion] = useState(0);
@@ -76,7 +115,7 @@ export function ScanView() {
       {scan.error && data && <p className="alert alert-warn">Could not refresh: {scan.error.message}. Showing the last answer.</p>}
       {pages.error && lastPages && <p className="alert alert-warn">Could not refresh the page list: {pages.error.message}. Showing the last list.</p>}
       {!data ? (
-        <p className="muted">Loading</p>
+        <ScanLoading rows={pageList?.pages.filter((page) => page.active && page.group === 'A').length} />
       ) : (
         <>
           <div className="scan-top">
