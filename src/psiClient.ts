@@ -116,6 +116,11 @@ export interface PsiCallOptions {
    */
   cacheBustIdImpl?: () => string;
   onRetry?: (info: RetryInfo) => void;
+  /**
+   * Called once for each HTTP request sent to PSI, retries included: each one uses quota. The UI server
+   * counts them (item 7); the CLI passes nothing. A hook that throws never fails the call.
+   */
+  onCall?: () => void;
   /** Aborts the whole call including retries. */
   signal?: AbortSignal;
 }
@@ -211,6 +216,7 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
     cacheBust = true,
     cacheBustIdImpl = defaultCacheBustId,
     onRetry,
+    onCall,
     signal,
   } = options;
 
@@ -247,6 +253,11 @@ export async function runPsiCall(options: PsiCallOptions): Promise<PsiCallResult
     let body: unknown;
 
     try {
+      try {
+        onCall?.();
+      } catch {
+        // Counting is not the measurement: it never stops one.
+      }
       response = await fetchImpl(endpoint, { signal: controller.signal });
 
       if (!response.ok) {
